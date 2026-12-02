@@ -21,6 +21,9 @@ failed_phases=()
 OPERATOR_NAMESPACE=$(oc get deployment openshift-gitops-operator-controller-manager \
   -n openshift-gitops-operator -o jsonpath='{.metadata.namespace}' --ignore-not-found)
 OPERATOR_NAMESPACE=${OPERATOR_NAMESPACE:-"openshift-operators"}
+# The rollouts-manager e2e tests read it to know where the controller looks for pull secrets
+# labelled for propagation (default "argo-rollouts"); upstream's runner exports it too.
+export OPERATOR_NAMESPACE
 
 SUBSCRIPTION_NAME=$(oc get subscription -n "$OPERATOR_NAMESPACE" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "openshift-gitops-operator")
 echo "Using subscription: ${SUBSCRIPTION_NAME} in ${OPERATOR_NAMESPACE}"
