@@ -15,6 +15,7 @@ jobs:
   notify:
     name: Wait and Notify Catalog Builds
     runs-on: ubuntu-24.04
+    if: endsWith(github.head_ref, '-rc') || endsWith(github.head_ref, '-nightly')
 
     steps:
       - name: Wait for Konflux PR build checks
@@ -81,6 +82,7 @@ jobs:
             echo "total=$TOTAL" >> "$GITHUB_OUTPUT"
             echo "succeeded=$SUCCEEDED" >> "$GITHUB_OUTPUT"
             echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+            echo "$KONFLUX" > /tmp/konflux-runs.json
             exit 0
           done
 
@@ -98,22 +100,60 @@ jobs:
             echo "icon=:large_yellow_circle:" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Format Slack payload
+        id: format
+        if: steps.poll.outputs.skip != 'true'
+        env:
+          ICON: ${{ steps.status.outputs.icon }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.head_ref }}
+          SUCCEEDED: ${{ steps.poll.outputs.succeeded }}
+          TOTAL: ${{ steps.poll.outputs.total }}
+          FAILED: ${{ steps.poll.outputs.failed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          BUILD=$(echo "$BRANCH" | sed 's/-\(rc\|nightly\)$//')
+          BUILD_TYPE_RAW=$(echo "$BRANCH" | grep -oE '(rc|nightly)$')
+          BUILD_TYPE=$([[ "$BUILD_TYPE_RAW" == "rc" ]] && echo "RC" || echo "Nightly")
+
+          jq -n \
+            --argjson runs "$(cat /tmp/konflux-runs.json)" \
+            --arg pr_url "$PR_URL" \
+            --arg pr_num "$PR_NUM" \
+            --arg branch "$BRANCH" \
+            --arg build "$BUILD" \
+            --arg build_type "$BUILD_TYPE" \
+            --arg succeeded "$SUCCEEDED" \
+            --arg total "$TOTAL" \
+            --arg failed "$FAILED" \
+            --arg run_url "$RUN_URL" \
+            '{
+              text: ($build_type + " Build " + $build),
+              blocks: [
+                {
+                  type: "section",
+                  text: {
+                    type: "mrkdwn",
+                    text: ("*" + $build_type + " Build <" + $pr_url + "|" + $build + ">*\n" + ([$runs[] | select(.conclusion == "success") |
+                      .name | capture("catalog-(?<major>[0-9]+)-(?<minor>[0-9]+)") |
+                      "`quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/catalog:v" + .major + "." + .minor + "-" + $branch + "`"
+                    ] | join("\n")))
+                  }
+                },
+                {
+                  type: "context",
+                  elements: [
+                    { type: "mrkdwn", text: ($succeeded + "/" + $total + " builds passed" + (if $failed != "0" then " • <" + $run_url + "|" + $failed + " failed>" else "" end)) }
+                  ]
+                }
+              ]
+            }' > /tmp/slack-payload.json
+
       - name: Send Slack notification
         if: steps.poll.outputs.skip != 'true'
         uses: slackapi/slack-github-action@v4.1.0
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           webhook-type: incoming-webhook
-          payload: |
-            {
-              "text": "${{ steps.status.outputs.icon }} *Catalog PR #${{ github.event.pull_request.number }} builds completed*",
-              "blocks": [
-                {
-                  "type": "section",
-                  "text": {
-                    "type": "mrkdwn",
-                    "text": "${{ steps.status.outputs.icon }} *Catalog builds completed for <${{ github.event.pull_request.html_url }}|PR #${{ github.event.pull_request.number }}>*\n*Branch:* `${{ github.head_ref }}`\n*Results:* ${{ steps.poll.outputs.succeeded }}/${{ steps.poll.outputs.total }} passed, ${{ steps.poll.outputs.failed }} failed\n*Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>"
-                  }
-                }
-              ]
-            }
+          payload-file-path: /tmp/slack-payload.json
