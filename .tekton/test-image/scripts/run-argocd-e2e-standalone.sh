@@ -823,6 +823,10 @@ export ARGOCD_E2E_K3S=true
 export ARGOCD_E2E_DEFAULT_TIMEOUT=30
 export ARGOCD_GPG_ENABLED=true
 export NO_PROXY='*'
+# Argo CD 3.6's clean-state step lists the fixture's work dir before creating it
+# (os.ReadDir, then mkdir -p), so without it every test fails with
+# "open /tmp/argo-e2e: no such file or directory". Upstream CI pre-creates it.
+mkdir -p "${ARGOCD_E2E_DIR:-/tmp/argo-e2e}"
 export ARGOCD_E2E_SKIP_GPG="${ARGOCD_E2E_SKIP_GPG:-true}"
 export ARGOCD_E2E_SKIP_OPENSHIFT="${ARGOCD_E2E_SKIP_OPENSHIFT:-true}"
 export ARGOCD_E2E_SKIP="${ARGOCD_E2E_SKIP:-}"
