@@ -12,6 +12,11 @@
 # the parallel suite's BeforeSuite skips every spec. This replaces the pod (at most twice)
 # and says so loudly; the bug itself still needs fixing in argocd-operator.
 #
+# `oc rollout status` alone is not enough: right after an install or upgrade the operator can
+# still be about to replace the Dex pod, so the check passes on the old pod and the new one
+# crash-loops a minute later (rc-1-23-0-1-hcp-upgrade-ocp50-m4kx9). So a ready rollout must
+# also stay crash-free for a short while, and the suites that need Dex call this again first.
+#
 # Usage:
 #   source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
 #   recover_dex_copy_oom [namespace] [deployment]
@@ -32,14 +37,16 @@ recover_dex_copy_oom() {
 
     local attempt
     for attempt in 1 2 3; do
-        if oc rollout status "deployment/$deploy" -n "$ns" --timeout=3m &>/dev/null; then
+        if oc rollout status "deployment/$deploy" -n "$ns" --timeout=3m &>/dev/null \
+            && sleep 45 && ! _dex_pods_crashing "$ns" "$selector" \
+            && oc rollout status "deployment/$deploy" -n "$ns" --timeout=3m &>/dev/null; then
             [[ $attempt -gt 1 ]] && echo "dex check: $deploy is ready after replacing its pod $((attempt - 1)) time(s)"
             [[ $attempt -eq 1 ]] && echo "dex check: $deploy is ready"
             return 0
         fi
         [[ $attempt -eq 3 ]] && break
 
-        echo "::warning::$deploy is not ready after 3m; likely the known Dex copyutil OOM (partial /shared/argocd-dex). Replacing the pod (attempt $attempt of 2)."
+        echo "::warning::$deploy is not ready or keeps crashing; likely the known Dex copyutil OOM (partial /shared/argocd-dex). Replacing the pod (attempt $attempt of 2)."
         oc get pods -n "$ns" -l "$selector" -o wide 2>/dev/null || true
         oc get pods -n "$ns" -l "$selector" -o go-template='{{range .items}}{{.metadata.name}}:{{range .status.initContainerStatuses}} init {{.name}} restarts={{.restartCount}}{{with .lastState.terminated}} last={{.reason}}/{{.exitCode}}{{end}};{{end}}{{range .status.containerStatuses}} {{.name}} restarts={{.restartCount}}{{with .lastState.terminated}} last={{.reason}}/{{.exitCode}}{{end}};{{end}}{{"\n"}}{{end}}' 2>/dev/null || true
         oc delete pod -n "$ns" -l "$selector" --wait=false || true
@@ -49,4 +56,13 @@ recover_dex_copy_oom() {
     echo "::warning::$deploy is still not ready after replacing its pod twice; continuing, the suites will report it"
     oc get pods -n "$ns" -l "$selector" -o wide 2>/dev/null || true
     return 0
+}
+
+# True when a pod of the selector is crash-looping or its last run ended in SIGSEGV (139),
+# which is how a truncated /shared/argocd-dex fails.
+_dex_pods_crashing() {
+    local ns=$1 selector=$2
+    oc get pods -n "$ns" -l "$selector" \
+        -o go-template='{{range .items}}{{range .status.containerStatuses}}{{with .state.waiting}}{{.reason}}{{"\n"}}{{end}}{{with .lastState.terminated}}exit={{.exitCode}}{{"\n"}}{{end}}{{end}}{{end}}' \
+        2>/dev/null | grep -qE '^(CrashLoopBackOff|exit=139)$'
 }

@@ -15,12 +15,17 @@ set -euo pipefail
 
 # shellcheck source=./lib/wait-for-resources.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/wait-for-resources.sh"
+# shellcheck source=./lib/dex-copy-oom.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
 
 RESULTS_DIR="${RESULTS_DIR:-/tmp/task-logs}"
 mkdir -p "${RESULTS_DIR}"
 
 NAMESPACE="${NAMESPACE:-openshift-gitops-operator}"
 GITOPS_NS="${GITOPS_NS:-openshift-gitops}"
+
+# Replace a Dex pod killed by the known copyutil OOM before checking SSO.
+recover_dex_copy_oom "${GITOPS_NS}" "${GITOPS_NS}-dex-server"
 if [[ -z "${CONFLUENCE_USERNAME:-}" && -f /confluence-credentials/username ]]; then
   CONFLUENCE_USERNAME=$(cat /confluence-credentials/username)
 fi
