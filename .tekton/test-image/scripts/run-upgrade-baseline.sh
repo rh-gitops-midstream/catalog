@@ -99,6 +99,10 @@ if oc get subscription "$SUBSCRIPTION_NAME" -n openshift-gitops-operator \
     -n openshift-gitops-operator --timeout=5m || true
 fi
 
+# The upgrade replaces the Dex pod too, and the new one can hit the same copy OOM.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
+recover_dex_copy_oom openshift-gitops openshift-gitops-dex-server
+
 # What the next suites will run against, for whoever reads the log.
 echo "--- installed after the upgrade baseline ---"
 oc get subscription,csv -n openshift-gitops-operator || true

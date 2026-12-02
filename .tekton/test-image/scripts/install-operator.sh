@@ -11,6 +11,7 @@ set -ex
 
 # shellcheck source=./lib/wait-for-resources.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/wait-for-resources.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
 
 MINOR_VERSION=$(echo "${OPENSHIFT_VERSION}" | grep -oP '^\d+\.\d+')
 
@@ -357,6 +358,9 @@ else
 fi
 
 echo "ArgoCD instance is ready"
+
+# Dex is not waited for above; see lib/dex-copy-oom.sh for why it gets a second chance.
+recover_dex_copy_oom openshift-gitops openshift-gitops-dex-server
 
 # Stop background pull-secret injection
 if [[ -n "${SA_PATCH_PID}" ]]; then
