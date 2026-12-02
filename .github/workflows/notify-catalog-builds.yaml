@@ -118,7 +118,7 @@ jobs:
           BUILD_TYPE=$([[ "$BUILD_TYPE_RAW" == "rc" ]] && echo "RC" || echo "Nightly")
 
           jq -n \
-            --argjson runs "$(cat /tmp/konflux-runs.json)" \
+            --slurpfile runs /tmp/konflux-runs.json \
             --arg pr_url "$PR_URL" \
             --arg pr_num "$PR_NUM" \
             --arg branch "$BRANCH" \
@@ -135,7 +135,7 @@ jobs:
                   type: "section",
                   text: {
                     type: "mrkdwn",
-                    text: ("*" + $build_type + " Build <" + $pr_url + "|" + $build + ">*\n" + ([$runs[] | select(.conclusion == "success") |
+                    text: ("*" + $build_type + " Build <" + $pr_url + "|" + $build + ">*\n" + ([$runs[0][] | select(.conclusion == "success") |
                       .name | capture("catalog-(?<major>[0-9]+)-(?<minor>[0-9]+)") |
                       "`quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/catalog:v" + .major + "." + .minor + "-" + $branch + "`"
                     ] | join("\n")))
