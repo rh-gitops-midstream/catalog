@@ -15,6 +15,22 @@ else
   ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
 fi
 
+# Prefer a hybrid post-quantum key exchange with GitHub. The UBI 9 base supports ML-KEM but
+# its DEFAULT crypto policy still negotiates plain curve25519, which leaves recorded traffic
+# open to later decryption. Only algorithms this ssh knows are listed, and ^ puts them ahead
+# of the usual defaults rather than replacing them.
+supported_kex=$(ssh -Q kex)
+pq_kex=""
+for alg in mlkem768x25519-sha256 sntrup761x25519-sha512; do
+  grep -qx "${alg}" <<<"${supported_kex}" && pq_kex+="${pq_kex:+,}${alg}"
+done
+if [[ -n "${pq_kex}" ]]; then
+  printf 'Host github.com\n  KexAlgorithms ^%s\n' "${pq_kex}" >> ~/.ssh/config
+  chmod 600 ~/.ssh/config
+else
+  echo "::warning::ssh offers no post-quantum key exchange; publishing over classical key exchange"
+fi
+
 REPO_DIR=$(mktemp -d)
 git clone --depth 1 "${RESULTS_REPO}" "${REPO_DIR}"
 
