@@ -30,14 +30,13 @@ mkdir -p "${LOG_DIR}"
     echo ""
 
     # Export all environment variables (excluding credentials and sensitive data)
-    env | grep -v -E '^(PATH=|HOME=|USER=|HOSTNAME=|PWD=|OLDPWD=|LS_COLORS=|DOCKER_CONFIG=|.*PASSWORD.*=|.*SECRET.*=|.*TOKEN.*=|.*KEY.*=)' | sort
+    env | grep -v -E '^(PATH=|HOME=|USER=|HOSTNAME=|PWD=|OLDPWD=|LS_COLORS=|DOCKER_CONFIG=|.*PASSWORD.*=|.*SECRET.*=|.*TOKEN.*=|.*KEY.*=|.*CREDENTIAL.*=|.*AUTH.*=)' | sort
 } > "${LOG_DIR}/env.sh"
 
-# Copy KUBECONFIG if it exists and is a file
-if [[ -n "${KUBECONFIG:-}" && -f "${KUBECONFIG}" ]]; then
-    cp "${KUBECONFIG}" "${LOG_DIR}/kubeconfig"
-    echo "Saved KUBECONFIG to ${LOG_DIR}/kubeconfig"
-fi
+# Record which cluster this ran on, never its kubeconfig: the bundle is public.
+# shellcheck source=./lib/cluster-identity.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/cluster-identity.sh"
+write_cluster_identity "${LOG_DIR}/cluster-identity.txt"
 
 # Create a reproduce.sh script
 {
@@ -52,7 +51,7 @@ fi
     echo '#   1. Extract the logs artifact: oras pull <quay-ref>'
     echo '#      tar xzf <task>-logs.tar.gz'
     echo '#   2. Source the environment: source env.sh'
-    echo '#   3. Set KUBECONFIG: export KUBECONFIG=kubeconfig (if present)'
+    echo '#   3. Log into the cluster named in cluster-identity.txt (credentials are not in the bundle)'
     echo '#   4. Run the command below (adjust paths as needed)'
     echo ''
     echo 'set -x'

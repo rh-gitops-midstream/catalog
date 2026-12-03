@@ -396,9 +396,11 @@ echo ""
 
 cd "${ARGO_CD_DIR}/test/e2e" || exit 1
 
-# Save KUBECONFIG for tests
 export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/config}"
-cp "$KUBECONFIG" "${RESULTS_DIR}/kubeconfig" 2>/dev/null || true
+# RESULTS_DIR is uploaded to public Quay: record the cluster, not its credentials.
+# shellcheck source=./lib/cluster-identity.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/cluster-identity.sh"
+write_cluster_identity "${RESULTS_DIR}/cluster-identity.txt"
 
 # Run tests
 # NOTE: go-junit-report is not installed in this image, so no JUnit XML is produced here.

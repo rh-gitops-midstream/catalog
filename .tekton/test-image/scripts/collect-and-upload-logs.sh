@@ -241,12 +241,12 @@ logs/
 │   ├── install-operator/
 │   │   ├── install-operator.log  ← stdout/stderr
 │   │   ├── env.sh                ← environment variables at execution time
-│   │   ├── kubeconfig            ← cluster credentials (if present)
+│   │   ├── cluster-identity.txt  ← API server, cluster ID, version (no credentials)
 │   │   └── reproduce.sh          ← script showing how to reproduce the run
 │   └── test-operator/
 │       ├── test-operator.log
 │       ├── env.sh
-│       ├── kubeconfig
+│       ├── cluster-identity.txt
 │       ├── reproduce.sh
 │       └── *.xml, *.json         ← test results (JUnit, JSON)
 ├── results/               ← copies of JUnit XML and JSON reports
@@ -258,14 +258,14 @@ logs/
 
 Each task directory includes:
 - **env.sh**: Environment variables (credentials filtered out)
-- **kubeconfig**: Cluster credentials (if task had cluster access)
+- **cluster-identity.txt**: Which cluster it ran on (API server, cluster ID, infrastructure name, version). No credentials: the bundle is public, so log in to that cluster through its owner (Hive claim or hcp slot) if it still exists
 - **reproduce.sh**: Instructions for reproducing the task execution
 
 To reproduce a failed task:
 ```bash
 cd tasks/install-operator/
 source env.sh
-export KUBECONFIG=kubeconfig
+cat cluster-identity.txt  # Which cluster; log in to it separately
 cat reproduce.sh  # Review the original command
 ```
 
@@ -276,7 +276,7 @@ cat reproduce.sh  # Review the original command
 3. If operator install failed, check install log for image pull or timeout issues
 4. Cross-reference with cluster events and pod logs for infrastructure problems
 5. Check if failures match known HyperShift limitations (skip list candidates)
-6. Use env.sh + kubeconfig to reproduce the task execution locally
+6. Use env.sh + reproduce.sh, against the cluster in cluster-identity.txt, to reproduce the task execution
 CLAUDE_EOF
 
 # -----------------------------------------------------------
