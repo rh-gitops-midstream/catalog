@@ -43,8 +43,7 @@ jobs:
             ')
 
             KONFLUX=$(jq '[.[] | select(
-              (.app.slug // "" | test("konflux"; "i")) or
-              (.name // "" | test("Red Hat Konflux"; "i"))
+              .name | test("^catalog-[0-9]+-[0-9]+-on-pull-request$")
             )]' <<< "$ALL_RUNS")
 
             TOTAL=$(jq 'length' <<< "$KONFLUX")
@@ -137,7 +136,7 @@ jobs:
                     type: "mrkdwn",
                     text: ("*" + $build_type + " Build <" + $pr_url + "|" + $build + ">*\n" + ([$runs[0][] | select(.conclusion == "success") |
                       .name | capture("catalog-(?<major>[0-9]+)-(?<minor>[0-9]+)") |
-                      "`quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/catalog:v" + .major + "." + .minor + "-" + $branch + "`"
+                      "• *v" + .major + "." + .minor + "* - `quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/catalog:v" + .major + "." + .minor + "-" + $branch + "`"
                     ] | join("\n")))
                   }
                 },
