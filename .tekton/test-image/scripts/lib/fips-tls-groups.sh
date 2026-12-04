@@ -18,8 +18,10 @@
 # Hive clusters only: a hosted cluster's apiserver/cluster is reconciled from its HostedCluster on
 # the hub, so a patch from inside would be reverted. The hosted legs run no sequential suites.
 #
-# Changing the profile rolls out kube-apiserver, openshift-apiserver and oauth (~20-40 min), so it
-# must happen before the operator is installed. Remove once the operator filters groups on FIPS.
+# Must happen before the operator is installed: it reads the profile at startup. On 4.18 the
+# Custom profile is usually a no-op for the platform (same ciphers and minimum version as
+# Intermediate, and 4.18 has no groups field), so kube-apiserver does not roll out at all; where it
+# does, the settle check below waits for it. Remove once the operator filters groups on FIPS.
 #
 # Usage:
 #   source "$(dirname "${BASH_SOURCE[0]}")/lib/fips-tls-groups.sh"
@@ -85,19 +87,20 @@ _fips_tls_groups_apply() {
                        "ECDHE-ECDSA-AES256-GCM-SHA384","ECDHE-RSA-AES256-GCM-SHA384",
                        "ECDHE-ECDSA-CHACHA20-POLY1305","ECDHE-RSA-CHACHA20-POLY1305"]}}}}'
 
-        # Wait for kube-apiserver to start a new revision, or the settle check below passes
-        # at once on the old one.
+        # kube-apiserver only rolls out if the effective config changed, which on 4.18 it
+        # usually does not (rc-…-95m9r stayed on its revision for 10m). Give it 3 minutes to
+        # start one so the settle check below does not pass on the old revision mid-change.
         local i rev=""
-        for i in $(seq 1 40); do
+        for i in $(seq 1 12); do
             rev=$(oc get kubeapiserver cluster -o jsonpath='{.status.latestAvailableRevision}' 2>/dev/null)
             [[ -n "$rev" && -n "$before" && "$rev" -gt "$before" ]] && break
             sleep 15
         done
-        if [[ -z "$rev" || -z "$before" || "$rev" -le "$before" ]]; then
-            echo "::error::fips tls groups: kube-apiserver did not start a new revision within 10m (still ${rev:-?})"
-            return 1
+        if [[ -n "$rev" && -n "$before" && "$rev" -gt "$before" ]]; then
+            echo "fips tls groups: kube-apiserver rolling out revision $rev"
+        else
+            echo "fips tls groups: no kube-apiserver rollout (effective config unchanged)"
         fi
-        echo "fips tls groups: kube-apiserver rolling out revision $rev"
     fi
 
     # Settled means: every control-plane node on the latest kube-apiserver revision, the
