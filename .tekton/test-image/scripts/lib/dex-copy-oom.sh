@@ -17,9 +17,32 @@
 # crash-loops a minute later (rc-1-23-0-1-hcp-upgrade-ocp50-m4kx9). So a ready rollout must
 # also stay crash-free for a short while, and the suites that need Dex call this again first.
 #
+# Replacing the pod is the fallback. First the check raises the memory limit on the ArgoCD
+# CR: spec.sso.dex.resources sets the limits of both Dex and copyutil (argocd-operator
+# getDexResources), and gitops-operator only fills in its 256Mi default when the field is
+# empty, so a raised limit stays. Only the limit goes up; the request, and with it
+# scheduling, stays as it was.
+#
+# The upgrade suite installs the old version and waits for the default instance inside one
+# Ginkgo run, so nothing here runs between the two; both upgrade baselines of v1.23.0-2 failed
+# that way with SSO Pending (rc-1-23-0-2-hive-upgrade-ocp50-bww7n). For that suite,
+# start_dex_memory_watch raises the limit on every Dex-enabled ArgoCD as soon as it appears.
+#
+# No suite asserts the default instance's Dex resources; 1-064 and 1-075 check 256Mi on
+# instances of their own, which neither function touches outside the upgrade suite.
+#
 # Usage:
 #   source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
 #   recover_dex_copy_oom [namespace] [deployment]
+#   start_dex_memory_watch; ...; stop_dex_memory_watch
+
+# Enough for the copy's page cache: the binary is ~342Mi, read and written, plus Dex.
+DEX_MEMORY_LIMIT="${DEX_MEMORY_LIMIT:-1Gi}"
+
+# Kubernetes memory quantity to bytes; anything unparseable counts as 0, so it gets raised.
+_DEX_JQ_BYTES='def bytes: (capture("^(?<n>[0-9.]+)(?<u>[KMGT]i?|)$") // {n: "0", u: ""})
+    | (.n | tonumber) * ({"": 1, K: 1e3, M: 1e6, G: 1e9, T: 1e12,
+                          Ki: 1024, Mi: 1048576, Gi: 1073741824, Ti: 1099511627776}[.u]);'
 
 recover_dex_copy_oom() {
     local ns=${1:-openshift-gitops}
@@ -29,6 +52,8 @@ recover_dex_copy_oom() {
         echo "dex check: no deployment/$deploy in $ns, nothing to do"
         return 0
     fi
+
+    raise_dex_memory_limit "$ns" "${deploy%-dex-server}"
 
     local selector
     selector=$(oc get deployment "$deploy" -n "$ns" \
@@ -65,4 +90,59 @@ _dex_pods_crashing() {
     oc get pods -n "$ns" -l "$selector" \
         -o go-template='{{range .items}}{{range .status.containerStatuses}}{{with .state.waiting}}{{.reason}}{{"\n"}}{{end}}{{with .lastState.terminated}}exit={{.exitCode}}{{"\n"}}{{end}}{{end}}{{end}}' \
         2>/dev/null | grep -qE '^(CrashLoopBackOff|exit=139)$'
+}
+
+# Raises spec.sso.dex.resources.limits.memory of one ArgoCD to DEX_MEMORY_LIMIT, unless Dex
+# is not its SSO provider or the limit is already at least that. Sets a 128Mi request only
+# where there is none, since a limit alone would make the request equal to it.
+raise_dex_memory_limit() {
+    local ns=$1 name=$2 cr
+    cr=$(oc get argocd "$name" -n "$ns" -o json 2>/dev/null) || return 0
+    _dex_memory_patch "$cr" >/dev/null || return 0
+    echo "::warning::raising the Dex memory limit of argocd/$name in $ns to ${DEX_MEMORY_LIMIT} (workaround for the copyutil OOM)"
+    oc patch argocd "$name" -n "$ns" --type=merge -p "$(_dex_memory_patch "$cr")" || true
+}
+
+# Prints the merge patch for one ArgoCD's JSON, or fails when none is needed.
+_dex_memory_patch() {
+    local want
+    want=$(_mem_bytes "$DEX_MEMORY_LIMIT")
+    jq -ce --argjson want "$want" --arg limit "$DEX_MEMORY_LIMIT" "$_DEX_JQ_BYTES"'
+        select(.spec.sso.provider == "dex")
+        | .spec.sso.dex.resources as $r
+        | select((($r.limits.memory // "0") | bytes) < $want)
+        | {spec: {sso: {dex: {resources: (
+              {limits: {memory: $limit}}
+              + (if $r.requests.memory then {} else {requests: {memory: "128Mi"}} end))}}}}
+    ' <<<"$1"
+}
+
+_mem_bytes() {
+    jq -rn --arg v "$1" "$_DEX_JQ_BYTES"' $v | bytes'
+}
+
+# For the upgrade suite only: every 10s, raise the limit on any Dex-enabled ArgoCD in the
+# cluster, so the instances the suite creates and the operator's default one get it before
+# their first copy or right after it. Stop it before the next suite, whose own instances
+# must keep what they set.
+start_dex_memory_watch() {
+    (
+        while :; do
+            oc get argocd -A -o json 2>/dev/null | jq -c '.items[]' 2>/dev/null | while read -r cr; do
+                _dex_memory_patch "$cr" >/dev/null || continue
+                raise_dex_memory_limit "$(jq -r .metadata.namespace <<<"$cr")" "$(jq -r .metadata.name <<<"$cr")"
+            done
+            sleep 10
+        done
+    ) &
+    DEX_MEMORY_WATCH_PID=$!
+    echo "dex memory watch: started (pid $DEX_MEMORY_WATCH_PID)"
+}
+
+stop_dex_memory_watch() {
+    [[ -n "${DEX_MEMORY_WATCH_PID:-}" ]] || return 0
+    kill "$DEX_MEMORY_WATCH_PID" 2>/dev/null
+    wait "$DEX_MEMORY_WATCH_PID" 2>/dev/null
+    unset DEX_MEMORY_WATCH_PID
+    echo "dex memory watch: stopped"
 }

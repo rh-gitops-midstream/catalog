@@ -52,8 +52,15 @@ unset GINKGO_SKIP GINKGO_FOCUS_FILE
 echo "upgrade baseline: ${PREVIOUS_CHANNEL}${PREVIOUS_VERSION:+ @ $PREVIOUS_VERSION}" \
      "-> ${NEW_CHANNEL}${NEW_VERSION:+ @ $NEW_VERSION}, suite from ${BRANCH}"
 
+# The suite installs the old version and waits for Dex in one run, so the Dex check below
+# comes too late for it; raise the Dex memory limit while it runs (lib/dex-copy-oom.sh).
+source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
+start_dex_memory_watch
+
 /usr/local/bin/run-e2e-tests.sh
 rc=$?
+
+stop_dex_memory_watch
 
 # The suite approves InstallPlans by hand, so the Subscription is left on Manual approval.
 # The suites that follow expect what install-operator.sh sets up -- Automatic -- and some
@@ -100,7 +107,6 @@ if oc get subscription "$SUBSCRIPTION_NAME" -n openshift-gitops-operator \
 fi
 
 # The upgrade replaces the Dex pod too, and the new one can hit the same copy OOM.
-source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
 recover_dex_copy_oom openshift-gitops openshift-gitops-dex-server
 
 # What the next suites will run against, for whoever reads the log.
