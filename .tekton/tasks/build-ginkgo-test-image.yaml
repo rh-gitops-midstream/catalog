@@ -71,7 +71,7 @@ spec:
         echo -n "${COMMIT_SHA}" > /workspace/source/COMMIT_SHA
 
     - name: check-cache
-      image: quay.io/skopeo/stable:v1.25.1@sha256:9ce297b1309340cb31cf4cd7529a638b912da0bbe30894e210dbf9aae9d8a5d5
+      image: quay.io/skopeo/stable:v1.25.1@sha256:4c137163f3c9b553155b2abef5baa7f0009f7dde2dd05e701826ff50319d8dcb
       volumeMounts:
         - name: source
           mountPath: /workspace/source
