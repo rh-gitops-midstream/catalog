@@ -14,7 +14,7 @@ concurrency:
 jobs:
   notify:
     name: Wait and Notify Catalog Builds
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     if: endsWith(github.head_ref, '-rc') || endsWith(github.head_ref, '-nightly')
 
     steps:
