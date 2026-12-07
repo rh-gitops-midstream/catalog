@@ -102,6 +102,10 @@ channels:
         replaces: openshift-gitops-operator.v1.21.8
         skipRange: '>=1.21.0 <1.21.9'
         bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:9e4828056fccaf2d41237203e5be984b33d76416ec5468c4f054ba8647a99c8a
+      - name: openshift-gitops-operator.v1.21.10
+        replaces: openshift-gitops-operator.v1.21.9
+        skipRange: '>=1.21.0 <1.21.10'
+        bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:81ce3d10e4485375442648028faf115f49f16e3f37708dcb168b3266e3d5484e
   - name: gitops-1.22
     supportedOCP: [v4.14, v4.15, v4.16, v4.17, v4.18, v4.19, v4.20, v4.21, v4.22, v5.0]
     versions:
