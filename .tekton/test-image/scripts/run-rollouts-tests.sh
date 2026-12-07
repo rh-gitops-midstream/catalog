@@ -30,42 +30,64 @@ echo "Using subscription: ${SUBSCRIPTION_NAME} in ${OPERATOR_NAMESPACE}"
 
 # --- Helper functions ---
 
-enable_rollouts_cluster_scoped() {
-  oc patch -n "$OPERATOR_NAMESPACE" subscription "$SUBSCRIPTION_NAME" \
-    --type merge --patch '{"spec": {"config": {"env": [{"name": "CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES", "value": "argo-rollouts,test-rom-ns-1,rom-ns-1"}]}}}'
+# The namespaces cluster-scoped RolloutManagers may use. The operator namespace is on the
+# list because the image-pull-secret propagation specs (argo-rollouts-manager, Rollouts
+# 1.10 / gitops 1.23) create a RolloutManager there; without it "should copy the source
+# secret even when the RM is in the operator namespace" failed on every 1.23.0-2 leg.
+# Upstream's runner (scripts/run-rollouts-e2e-tests.sh) lists it as well.
+CLUSTER_SCOPED_NAMESPACES="argo-rollouts,test-rom-ns-1,rom-ns-1,${OPERATOR_NAMESPACE}"
+ROLLOUTS_ENV_NAMES='["CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES","NAMESPACE_SCOPED_ARGO_ROLLOUTS"]'
 
-  for _ in {1..30}; do
-    if oc get deployment openshift-gitops-operator-controller-manager -n "$OPERATOR_NAMESPACE" \
-        -o jsonpath='{.spec.template.spec.containers[0].env}' | grep -q 'CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES'; then
-      break
-    fi
-    echo "Waiting for CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES to be set"
-    sleep 5
-  done
-  wait_for_operator_pods "$OPERATOR_NAMESPACE"
+# Sets the Rollouts entries of the Subscription's env to $1 (a JSON array), keeping any
+# other entries. A merge patch replaces the whole env array, which is why the namespace-
+# scoped setup used to lose CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES="" when it set
+# NAMESPACE_SCOPED_ARGO_ROLLOUTS in a second patch. Ported from gitops-operator #1618.
+set_rollouts_env() {
+  local desired="$1" patch
+  patch=$(oc get subscription "$SUBSCRIPTION_NAME" -n "$OPERATOR_NAMESPACE" -o json |
+    jq -c --argjson names "$ROLLOUTS_ENV_NAMES" --argjson desired "$desired" '
+      ((.spec.config.env // []) | map(select(.name as $n | $names | index($n) | not))) + $desired as $env
+      | {metadata: {resourceVersion: .metadata.resourceVersion},
+         spec: {config: {env: (if $env == [] then null else $env end)}}}') || return
+  oc patch subscription "$SUBSCRIPTION_NAME" -n "$OPERATOR_NAMESPACE" --type merge -p "$patch"
 }
 
-enable_rollouts_namespace_scoped() {
-  oc patch -n "$OPERATOR_NAMESPACE" subscription "$SUBSCRIPTION_NAME" \
-    --type merge --patch '{"spec": {"config": {"env": [{"name": "CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES", "value": ""}]}}}'
-  oc patch -n "$OPERATOR_NAMESPACE" subscription "$SUBSCRIPTION_NAME" \
-    --type merge --patch '{"spec": {"config": {"env": [{"name": "NAMESPACE_SCOPED_ARGO_ROLLOUTS", "value": "true"}]}}}'
-
+# Waits until OLM has put exactly those Rollouts entries on the operator Deployment, then
+# for its pods. Checking for the name alone passed on the old template. On cleanup OLM may
+# restore the CSV's own default namespace list, so only our values have to be gone.
+wait_for_rollouts_env() {
+  local scope="$1" desired="$2"
   for _ in {1..30}; do
-    if oc get deployment openshift-gitops-operator-controller-manager -n "$OPERATOR_NAMESPACE" \
-        -o jsonpath='{.spec.template.spec.containers[0].env}' | grep -q 'NAMESPACE_SCOPED_ARGO_ROLLOUTS'; then
-      break
+    if oc get deployment openshift-gitops-operator-controller-manager -n "$OPERATOR_NAMESPACE" -o json |
+        jq -e --arg scope "$scope" --arg ours "$CLUSTER_SCOPED_NAMESPACES" \
+          --argjson names "$ROLLOUTS_ENV_NAMES" --argjson desired "$desired" '
+          [.spec.template.spec.containers[0].env[]? | select(.name as $n | $names | index($n))]
+          | if $scope == "cleanup" then
+              all(.[]; .name != "NAMESPACE_SCOPED_ARGO_ROLLOUTS" and .value != $ours)
+            else
+              (map(.value //= "") | sort_by(.name)) == ($desired | sort_by(.name))
+            end' >/dev/null; then
+      wait_for_operator_pods "$OPERATOR_NAMESPACE"
+      return
     fi
-    echo "Waiting for NAMESPACE_SCOPED_ARGO_ROLLOUTS to be set"
+    echo "Waiting for the ${scope} Rollouts settings on the operator Deployment"
     sleep 5
   done
-  wait_for_operator_pods "$OPERATOR_NAMESPACE"
+  echo "ERROR: the operator Deployment never got the ${scope} Rollouts settings"
+  return 1
 }
 
-disable_rollouts_config() {
-  oc patch -n "$OPERATOR_NAMESPACE" subscription "$SUBSCRIPTION_NAME" \
-    --type json --patch '[{"op": "remove", "path": "/spec/config"}]' || true
-  wait_for_operator_pods "$OPERATOR_NAMESPACE"
+set_rollouts_scope() {
+  local scope="$1" desired
+  case "$scope" in
+    cluster)
+      desired='[{"name":"CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES","value":"'"$CLUSTER_SCOPED_NAMESPACES"'"}]' ;;
+    namespace)
+      desired='[{"name":"NAMESPACE_SCOPED_ARGO_ROLLOUTS","value":"true"},{"name":"CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES","value":""}]' ;;
+    cleanup)
+      desired='[]' ;;
+  esac
+  set_rollouts_env "$desired" && wait_for_rollouts_env "$scope" "$desired"
 }
 
 # Runs one test phase, copying its output to a log file, and records the phase as failed
@@ -106,7 +128,7 @@ drop_race_flag() {
 }
 
 cleanup() {
-  disable_rollouts_config
+  set_rollouts_scope cleanup || true
   oc delete rollouts -A --all 2>/dev/null || true
   oc delete rolloutmanager -A --all 2>/dev/null || true
 }
@@ -176,7 +198,7 @@ oc get rolloutmanager -A 2>/dev/null || true
 oc delete rollouts -A --all --wait=true --timeout=5m 2>/dev/null || true
 oc delete rolloutmanager -A --all --wait=true --timeout=5m 2>/dev/null || true
 
-enable_rollouts_cluster_scoped
+set_rollouts_scope cluster || echo "::warning::could not switch Rollouts to cluster scope; the next phase will show it"
 
 echo "=== Running cluster-scoped E2E tests ==="
 run_phase "argo-rollouts-manager cluster-scoped" "${RESULTS_DIR}/rollout-manager-cluster-scoped.log" \
@@ -184,7 +206,7 @@ run_phase "argo-rollouts-manager cluster-scoped" "${RESULTS_DIR}/rollout-manager
 
 kubectl delete rolloutmanagers --all -n test-rom-ns-1 || true
 
-enable_rollouts_namespace_scoped
+set_rollouts_scope namespace || echo "::warning::could not switch Rollouts to namespace scope; the next phase will show it"
 
 echo "=== Running namespace-scoped E2E tests ==="
 run_phase "argo-rollouts-manager namespace-scoped" "${RESULTS_DIR}/rollout-manager-namespace-scoped.log" \
@@ -194,13 +216,26 @@ kubectl delete rolloutmanagers --all -n test-rom-ns-1 || true
 
 # --- 2. Upstream argo-rollouts E2E tests ---
 
-enable_rollouts_cluster_scoped
+set_rollouts_scope cluster || echo "::warning::could not switch Rollouts to cluster scope; the next phase will show it"
 
 cd "$ROLLOUTS_TMP_DIR/argo-rollouts-manager"
 
+# From Rollouts 1.10 (gitops 1.23), TestMalformedRollout and TestMalformedRolloutEphemeralCtr
+# leave a Rollout the client cannot decode ("quantities must match the regular
+# expression"), which breaks the watch of every functional test after them. On 1.23.0-2
+# the phase sat in TestFunctionalSuite until PHASE_TIMEOUT. Skipped as in gitops-operator
+# #1618; older Rollouts keep the full list. $$ is Make's escape for a literal $.
+upstream_env=(SKIP_RUN_STEP=true)
+rollouts_version=$(sed -n 's/^CURRENT_ROLLOUTS_VERSION=//p' hack/run-upstream-argo-rollouts-e2e-tests.sh | head -1)
+echo "upstream Argo Rollouts version: ${rollouts_version:-unknown}"
+if [[ -n "$rollouts_version" && "$(printf '%s\n' v1.10.0 "$rollouts_version" | sort -V | head -1)" == v1.10.0 ]]; then
+  upstream_env+=('E2E_TEST_OPTIONS=-skip="^TestFunctionalSuite$$/^(TestMalformedRollout|TestMalformedRolloutEphemeralCtr)$$"')
+  echo "skipping TestMalformedRollout and TestMalformedRolloutEphemeralCtr"
+fi
+
 echo "=== Running upstream argo-rollouts E2E tests ==="
 run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" \
-  env SKIP_RUN_STEP=true hack/run-upstream-argo-rollouts-e2e-tests.sh
+  env "${upstream_env[@]}" hack/run-upstream-argo-rollouts-e2e-tests.sh
 
 # --- 3. rollouts-plugin-trafficrouter-openshift E2E tests ---
 
