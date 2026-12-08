@@ -46,7 +46,7 @@ set_rollouts_env() {
   local desired="$1" patch
   patch=$(oc get subscription "$SUBSCRIPTION_NAME" -n "$OPERATOR_NAMESPACE" -o json |
     jq -c --argjson names "$ROLLOUTS_ENV_NAMES" --argjson desired "$desired" '
-      ((.spec.config.env // []) | map(select(.name as $n | $names | index($n) | not))) + $desired as $env
+      (((.spec.config.env // []) | map(select(.name as $n | $names | index($n) | not))) + $desired) as $env
       | {metadata: {resourceVersion: .metadata.resourceVersion},
          spec: {config: {env: (if $env == [] then null else $env end)}}}') || return
   oc patch subscription "$SUBSCRIPTION_NAME" -n "$OPERATOR_NAMESPACE" --type merge -p "$patch"
