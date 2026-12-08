@@ -12,7 +12,6 @@ set -ex
 # shellcheck source=./lib/wait-for-resources.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/wait-for-resources.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/dex-copy-oom.sh"
-source "$(dirname "${BASH_SOURCE[0]}")/lib/fips-tls-groups.sh"
 
 MINOR_VERSION=$(echo "${OPENSHIFT_VERSION}" | grep -oP '^\d+\.\d+')
 
@@ -38,10 +37,6 @@ fi
 echo "Installing GitOps Operator from catalog: ${CATALOG_IMAGE}"
 echo "OpenShift version: ${OPENSHIFT_VERSION} (minor: ${MINOR_VERSION})"
 echo "Target namespace: ${NAMESPACE}"
-
-# 0. FIPS clusters on 1.23: change the cluster TLS profile before the operator reads it, or
-# gitops-plugin crash-loops (see lib/fips-tls-groups.sh). Rolls out the API servers when it applies.
-apply_fips_tls_groups_workaround
 
 # 1. Inject quay pull credentials into cluster
 if [[ -f "/quay-pull-credentials/.dockerconfigjson" ]]; then
