@@ -277,7 +277,7 @@ cd "$ROLLOUTS_TMP_DIR/argo-rollouts-manager"
 rollouts_version=$(sed -n 's/^CURRENT_ROLLOUTS_VERSION=//p' hack/run-upstream-argo-rollouts-e2e-tests.sh | head -1)
 echo "upstream Argo Rollouts version: ${rollouts_version:-unknown}"
 upstream_test_options=-timeout=45m
-if [[ "${ROLLOUTS_RUN_MALFORMED_TESTS:-false}" != true ]]; then
+if [[ "${ROLLOUTS_RUN_MALFORMED_TESTS:-true}" != true ]]; then
   upstream_test_options='-skip="^TestFunctionalSuite$$/^(TestMalformedRollout|TestMalformedRolloutEphemeralCtr)$$" '"$upstream_test_options"
   echo "skipping TestMalformedRollout and TestMalformedRolloutEphemeralCtr"
 else
