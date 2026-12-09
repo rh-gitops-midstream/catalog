@@ -234,21 +234,7 @@ oc get rolloutmanager -A 2>/dev/null || true
 oc delete rollouts -A --all --wait=true --timeout=5m 2>/dev/null || true
 oc delete rolloutmanager -A --all --wait=true --timeout=5m 2>/dev/null || true
 
-set_rollouts_scope cluster || echo "::warning::could not switch Rollouts to cluster scope; the next phase will show it"
-
-echo "=== Running cluster-scoped E2E tests ==="
-run_phase "argo-rollouts-manager cluster-scoped" "${RESULTS_DIR}/rollout-manager-cluster-scoped.log" \
-  env DISABLE_METRICS=true make test-e2e-cluster-scoped
-
-kubectl delete rolloutmanagers --all -n test-rom-ns-1 || true
-
-set_rollouts_scope namespace || echo "::warning::could not switch Rollouts to namespace scope; the next phase will show it"
-
-echo "=== Running namespace-scoped E2E tests ==="
-run_phase "argo-rollouts-manager namespace-scoped" "${RESULTS_DIR}/rollout-manager-namespace-scoped.log" \
-  env DISABLE_METRICS=true make test-e2e-namespace-scoped
-
-kubectl delete rolloutmanagers --all -n test-rom-ns-1 || true
+# verify/rollouts-malformed-only: the rollouts-manager suites are not run.
 
 # --- 2. Upstream argo-rollouts E2E tests ---
 
@@ -276,48 +262,18 @@ cd "$ROLLOUTS_TMP_DIR/argo-rollouts-manager"
 # A clean pass takes about 35 minutes of go test (1.20.14-3: 39m for the whole phase).
 rollouts_version=$(sed -n 's/^CURRENT_ROLLOUTS_VERSION=//p' hack/run-upstream-argo-rollouts-e2e-tests.sh | head -1)
 echo "upstream Argo Rollouts version: ${rollouts_version:-unknown}"
-upstream_test_options=-timeout=45m
-if [[ "${ROLLOUTS_RUN_MALFORMED_TESTS:-false}" != true ]]; then
-  upstream_test_options='-skip="^TestFunctionalSuite$$/^(TestMalformedRollout|TestMalformedRolloutEphemeralCtr)$$" '"$upstream_test_options"
-  echo "skipping TestMalformedRollout and TestMalformedRolloutEphemeralCtr"
-else
-  echo "running TestMalformedRollout and TestMalformedRolloutEphemeralCtr (ROLLOUTS_RUN_MALFORMED_TESTS=true)"
-fi
+# verify/rollouts-malformed-only: only the two Malformed tests, against the controller the
+# operator deployed. They pass against a controller built with Go 1.26 and fail (then
+# break every later list of Rollouts) with Go 1.27. $$ is Make's escape for a literal $.
+upstream_test_options='-run="^TestFunctionalSuite$$/^(TestMalformedRollout|TestMalformedRolloutEphemeralCtr)$$" -timeout=10m'
+echo "running only TestMalformedRollout and TestMalformedRolloutEphemeralCtr"
 upstream_env=(SKIP_RUN_STEP=true "E2E_TEST_OPTIONS=${upstream_test_options}")
 
 echo "=== Running upstream argo-rollouts E2E tests ==="
-run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" PHASE_TIMEOUT=100m \
+run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" PHASE_TIMEOUT=40m \
   env "${upstream_env[@]}" hack/run-upstream-argo-rollouts-e2e-tests.sh
 
-# --- 3. rollouts-plugin-trafficrouter-openshift E2E tests ---
-
-echo "=== Running rollouts OpenShift route plugin E2E tests ==="
-
-kubectl delete ns argo-rollouts 2>/dev/null || true
-kubectl wait --timeout=5m --for=delete namespace/argo-rollouts 2>/dev/null || true
-kubectl create ns argo-rollouts
-kubectl config set-context --current --namespace=argo-rollouts
-
-cat <<EOF | kubectl apply -f -
-apiVersion: argoproj.io/v1alpha1
-kind: RolloutManager
-metadata:
-  name: argo-rollout
-  namespace: argo-rollouts
-spec: {}
-EOF
-
-cd "$ROLLOUTS_TMP_DIR"
-git clone https://github.com/argoproj-labs/rollouts-plugin-trafficrouter-openshift
-cd "$ROLLOUTS_TMP_DIR/rollouts-plugin-trafficrouter-openshift"
-git checkout "$TARGET_PLUGIN_COMMIT"
-
-drop_race_flag Makefile
-
-run_phase "rollouts-plugin-trafficrouter-openshift" "${RESULTS_DIR}/rollouts-plugin.log" \
-  make test-e2e
-
-# --- Done ---
+# verify/rollouts-malformed-only: the route plugin tests are not run.
 
 go_cache_push "rollouts-${TARGET_ROLLOUT_MANAGER_COMMIT}"
 
