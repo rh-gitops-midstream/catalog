@@ -167,3 +167,19 @@ spec:
     mirrors:
       - quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/argocd-promoter-extension-rhel9
       - registry.stage.redhat.io/openshift-gitops-1/argocd-promoter-extension-rhel9
+
+  # -------------------------
+  # GitOps AI Controller
+  # -------------------------
+  - source: registry.redhat.io/openshift-gitops-1/gitops-ai-controller-rhel9
+    mirrors:
+      - quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-ai-controller-rhel9
+      - registry.stage.redhat.io/openshift-gitops-1/gitops-ai-controller-rhel9
+
+  # -------------------------
+  # Agentic Skills
+  # -------------------------
+  - source: registry.redhat.io/openshift-layered-ai/skills
+    mirrors:
+      - quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/skills
+      - registry.stage.redhat.io/openshift-layered-ai/skills
