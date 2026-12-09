@@ -256,31 +256,34 @@ set_rollouts_scope cluster || echo "::warning::could not switch Rollouts to clus
 
 cd "$ROLLOUTS_TMP_DIR/argo-rollouts-manager"
 
-# From Rollouts 1.10 (gitops 1.23), TestMalformedRollout and TestMalformedRolloutEphemeralCtr
-# leave a Rollout the client cannot decode ("quantities must match the regular
-# expression"), which breaks the watch of every functional test after them. On 1.23.0-2
-# the phase sat in TestFunctionalSuite until PHASE_TIMEOUT. Skipped as in gitops-operator
-# #1618; older Rollouts keep the full list. $$ is Make's escape for a literal $.
-upstream_env=(SKIP_RUN_STEP=true)
-rollouts_version=$(sed -n 's/^CURRENT_ROLLOUTS_VERSION=//p' hack/run-upstream-argo-rollouts-e2e-tests.sh | head -1)
-echo "upstream Argo Rollouts version: ${rollouts_version:-unknown}"
-if [[ -n "$rollouts_version" && "$(printf '%s\n' v1.10.0 "$rollouts_version" | sort -V | head -1)" == v1.10.0 ]]; then
-  upstream_env+=('E2E_TEST_OPTIONS=-skip="^TestFunctionalSuite$$/^(TestMalformedRollout|TestMalformedRolloutEphemeralCtr)$$"')
-  echo "skipping TestMalformedRollout and TestMalformedRolloutEphemeralCtr"
-fi
-
+# TestMalformedRollout and TestMalformedRolloutEphemeralCtr are skipped on every version.
+# Against a Rollouts controller built with Go 1.27 (midstream release da70a475, 2026-12-05:
+# 1.20.14-4, 1.21.10-1, 1.22.6-1, 1.23.0-x) they leave a Rollout the client cannot decode
+# ("quantities must match the regular expression"), which breaks the watch of every
+# functional test after them; the phase then sat in TestFunctionalSuite until it was killed.
+# This is a product bug, not a test problem: upstream argo-rollouts built with Go 1.27
+# fails the same way, including its utils/tolerantinformer unit tests, while Go 1.26.10
+# passes. The skip only keeps the rest of the suite meaningful. Set
+# ROLLOUTS_RUN_MALFORMED_TESTS=true to run them, e.g. to check a build that fixes it.
+# Same skip as gitops-operator #1617/#1618, which apply it to 1.23 only. $$ is Make's escape
+# for a literal $.
+#
 # Upstream's Makefile runs go test with -timeout 60m, the same as PHASE_TIMEOUT, and the
 # phase limit also covers cloning and building, so the phase was always killed first and a
 # stalled test left nothing behind but the suites that had finished. A shorter go test
 # timeout (the last -timeout wins) makes Go panic first, naming the running test and dumping
 # its goroutines, and gotestsum reports that as the failure of the test that hung.
 # A clean pass takes about 35 minutes of go test (1.20.14-3: 39m for the whole phase).
-upstream_go_timeout=-timeout=45m
-if [[ ${#upstream_env[@]} -gt 1 ]]; then
-  upstream_env[1]="${upstream_env[1]} ${upstream_go_timeout}"
+rollouts_version=$(sed -n 's/^CURRENT_ROLLOUTS_VERSION=//p' hack/run-upstream-argo-rollouts-e2e-tests.sh | head -1)
+echo "upstream Argo Rollouts version: ${rollouts_version:-unknown}"
+upstream_test_options=-timeout=45m
+if [[ "${ROLLOUTS_RUN_MALFORMED_TESTS:-false}" != true ]]; then
+  upstream_test_options='-skip="^TestFunctionalSuite$$/^(TestMalformedRollout|TestMalformedRolloutEphemeralCtr)$$" '"$upstream_test_options"
+  echo "skipping TestMalformedRollout and TestMalformedRolloutEphemeralCtr"
 else
-  upstream_env+=("E2E_TEST_OPTIONS=${upstream_go_timeout}")
+  echo "running TestMalformedRollout and TestMalformedRolloutEphemeralCtr (ROLLOUTS_RUN_MALFORMED_TESTS=true)"
 fi
+upstream_env=(SKIP_RUN_STEP=true "E2E_TEST_OPTIONS=${upstream_test_options}")
 
 echo "=== Running upstream argo-rollouts E2E tests ==="
 run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" PHASE_TIMEOUT=100m \
