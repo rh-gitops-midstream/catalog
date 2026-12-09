@@ -273,6 +273,23 @@ echo "=== Running upstream argo-rollouts E2E tests ==="
 run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" PHASE_TIMEOUT=40m \
   env "${upstream_env[@]}" hack/run-upstream-argo-rollouts-e2e-tests.sh
 
+# The verdict comes from the two tests' own results, not the phase's exit code: upstream's
+# runner insists on seeing at least one failing test ("there may be something wrong with
+# the parser"), so a fully green filtered run exits 1. Pass = both tests PASS on the first
+# run and neither has a FAIL line (gotestsum re-runs failures, so any FAIL means it failed).
+up_log="${RESULTS_DIR}/argo-rollouts-upstream.log"
+failed_phases=("${failed_phases[@]/upstream argo-rollouts}")
+mapfile -t failed_phases < <(printf '%s\n' "${failed_phases[@]}" | sed '/^$/d')
+for t in TestMalformedRollout TestMalformedRolloutEphemeralCtr; do
+  if grep -q "^PASS test/e2e.TestFunctionalSuite/${t} (" "$up_log" &&
+     ! grep -q "^FAIL test/e2e.TestFunctionalSuite/${t} (" "$up_log"; then
+    echo "MALFORMED CHECK: ${t} passed"
+  else
+    echo "MALFORMED CHECK: ${t} FAILED"
+    failed_phases+=("${t}")
+  fi
+done
+
 # verify/rollouts-malformed-only: the route plugin tests are not run.
 
 go_cache_push "rollouts-${TARGET_ROLLOUT_MANAGER_COMMIT}"
