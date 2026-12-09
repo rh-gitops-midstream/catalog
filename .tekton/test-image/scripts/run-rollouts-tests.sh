@@ -102,19 +102,55 @@ set_rollouts_scope() {
 # argo-rollouts phase polled for deployment/argo-rollouts for five hours, until the
 # pipeline timeout cancelled the leg and nothing it had run was published. A whole clean
 # run of this script takes about 1h40m.
+#
+# A phase that needs longer passes its own limit as PHASE_TIMEOUT=... before the command.
 PHASE_TIMEOUT="${PHASE_TIMEOUT:-60m}"
 run_phase() {
-  local name="$1" log="$2" rc
+  local name="$1" log="$2" rc limit="$PHASE_TIMEOUT"
   shift 2
-  timeout --kill-after=1m "$PHASE_TIMEOUT" "$@" 2>&1 | tee "$log"
+  if [[ $1 == PHASE_TIMEOUT=* ]]; then
+    limit=${1#PHASE_TIMEOUT=}
+    shift
+  fi
+  timeout --kill-after=1m "$limit" "$@" 2>&1 | tee "$log"
   rc=${PIPESTATUS[0]}
   if [[ $rc == 124 || $rc == 137 ]]; then
-    echo "ERROR: ${name} did not finish within ${PHASE_TIMEOUT}"
+    echo "ERROR: ${name} did not finish within ${limit}"
   fi
   if [[ $rc != 0 ]]; then
     echo "ERROR: ${name} failed (exit ${rc})"
     failed_phases+=("$name")
+    collect_rollouts_diagnostics "$name"
   fi
+}
+
+# Saves what the Rollouts controllers were doing when a phase failed. The phase logs only
+# show the test side: on every hosted run from 2026-12-05 (1.20.14-4, 1.21.10-1, 1.22.6-1,
+# 1.23.0-2) the upstream phase stalled in TestFunctionalSuite, while the same test code
+# passed against 1.20.14-3 and 1.22.5-1, so the difference is in the controller, whose
+# logs and restarts were not kept. Best effort: never fails the run.
+collect_rollouts_diagnostics() {
+  local dir
+  dir="${RESULTS_DIR}/diagnostics/$(tr -c 'A-Za-z0-9-' '-' <<<"$1" | sed 's/-*$//')"
+  mkdir -p "$dir"
+  {
+    oc get rolloutmanager -A -o wide
+    oc get pods -A -l app.kubernetes.io/name=argo-rollouts -o wide
+    oc get rollouts,experiments,analysisruns -A
+  } >"$dir/state.txt" 2>&1 || true
+  oc get events -A --field-selector type=Warning --sort-by=.lastTimestamp >"$dir/warning-events.txt" 2>&1 || true
+  local ns pod
+  while read -r ns pod; do
+    [[ -n $pod ]] || continue
+    oc logs -n "$ns" "$pod" --all-containers --tail=5000 >"$dir/${ns}_${pod}.log" 2>&1 || true
+    oc logs -n "$ns" "$pod" --all-containers --previous >"$dir/${ns}_${pod}.previous.log" 2>/dev/null ||
+      rm -f "$dir/${ns}_${pod}.previous.log"
+    oc get pod -n "$ns" "$pod" -o jsonpath='{range .status.containerStatuses[*]}{.name} restarts={.restartCount} last={.lastState.terminated.reason} exit={.lastState.terminated.exitCode}{"\n"}{end}' \
+      >>"$dir/restarts.txt" 2>&1 || true
+  done < <(oc get pods -A -l app.kubernetes.io/name=argo-rollouts \
+             -o jsonpath='{range .items[*]}{.metadata.namespace} {.metadata.name}{"\n"}{end}' 2>/dev/null)
+  echo "Rollouts diagnostics for '$1' saved in ${dir}"
+  cat "$dir/restarts.txt" 2>/dev/null || true
 }
 
 # Removes -race from an upstream `go test` line. The test image has no C compiler, so
@@ -233,8 +269,21 @@ if [[ -n "$rollouts_version" && "$(printf '%s\n' v1.10.0 "$rollouts_version" | s
   echo "skipping TestMalformedRollout and TestMalformedRolloutEphemeralCtr"
 fi
 
+# Upstream's Makefile runs go test with -timeout 60m, the same as PHASE_TIMEOUT, and the
+# phase limit also covers cloning and building, so the phase was always killed first and a
+# stalled test left nothing behind but the suites that had finished. A shorter go test
+# timeout (the last -timeout wins) makes Go panic first, naming the running test and dumping
+# its goroutines, and gotestsum reports that as the failure of the test that hung.
+# A clean pass takes about 35 minutes of go test (1.20.14-3: 39m for the whole phase).
+upstream_go_timeout=-timeout=45m
+if [[ ${#upstream_env[@]} -gt 1 ]]; then
+  upstream_env[1]="${upstream_env[1]} ${upstream_go_timeout}"
+else
+  upstream_env+=("E2E_TEST_OPTIONS=${upstream_go_timeout}")
+fi
+
 echo "=== Running upstream argo-rollouts E2E tests ==="
-run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" \
+run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" PHASE_TIMEOUT=100m \
   env "${upstream_env[@]}" hack/run-upstream-argo-rollouts-e2e-tests.sh
 
 # --- 3. rollouts-plugin-trafficrouter-openshift E2E tests ---
