@@ -172,6 +172,43 @@ if [[ -n "${GINKGO_SKIP:-}" ]]; then
   echo "Skipping tests matching: ${GINKGO_SKIP}"
 fi
 
+# SHARD_INDEX (1-based) of SHARD_COUNT: run every SHARD_COUNT-th spec file of TEST_DIR,
+# in name order, starting at SHARD_INDEX. The files are listed here, after the checkout,
+# so a test added or renamed on the branch is always in exactly one shard. (The shards
+# used to carry hand-written file lists; by 2026-12 those had drifted so far that 25 of
+# the 60 sequential files ran in neither shard, and Ginkgo silently ran nothing for a
+# name that no longer existed.)
+if [[ -n "${SHARD_COUNT:-}" ]]; then
+  if [[ -n "${GINKGO_FOCUS_FILE:-}" ]]; then
+    echo "ERROR: set either SHARD_COUNT/SHARD_INDEX or GINKGO_FOCUS_FILE, not both" >&2
+    exit 1
+  fi
+  if ! [[ "${SHARD_COUNT}" =~ ^[1-9][0-9]*$ && "${SHARD_INDEX:-}" =~ ^[1-9][0-9]*$ ]] ||
+     (( SHARD_INDEX > SHARD_COUNT )); then
+    echo "ERROR: SHARD_INDEX must be 1..SHARD_COUNT, got SHARD_INDEX='${SHARD_INDEX:-}' SHARD_COUNT='${SHARD_COUNT}'" >&2
+    exit 1
+  fi
+  # Every .go file in the suite directory except the suite bootstrap: Ginkgo compiles
+  # the whole package, so specs also live in files without the _test.go suffix.
+  mapfile -t ALL_SPEC_FILES < <(find "${TEST_DIR}" -maxdepth 1 -name '*.go' ! -name 'suite_test.go' \
+    -printf '%f\n' | LC_ALL=C sort)
+  SHARD_FILES=()
+  for i in "${!ALL_SPEC_FILES[@]}"; do
+    if (( i % SHARD_COUNT == SHARD_INDEX - 1 )); then
+      SHARD_FILES+=("${ALL_SPEC_FILES[$i]}")
+    fi
+  done
+  if (( ${#SHARD_FILES[@]} == 0 )); then
+    echo "ERROR: shard ${SHARD_INDEX}/${SHARD_COUNT} of ${TEST_DIR} has no spec files" >&2
+    exit 1
+  fi
+  echo "Shard ${SHARD_INDEX}/${SHARD_COUNT}: ${#SHARD_FILES[@]} of ${#ALL_SPEC_FILES[@]} spec files in ${TEST_DIR}:"
+  printf '  %s\n' "${SHARD_FILES[@]}"
+  # One anchored alternative per file, dots escaped, so 1-12 cannot match 1-121.
+  GINKGO_FOCUS_FILE=$(printf '/%s$|' "${SHARD_FILES[@]//./\\.}")
+  GINKGO_FOCUS_FILE="${GINKGO_FOCUS_FILE%|}"
+fi
+
 if [[ -n "${GINKGO_FOCUS_FILE:-}" ]]; then
   GINKGO_ARGS+=("--focus-file=${GINKGO_FOCUS_FILE}")
   echo "Focusing on files matching: ${GINKGO_FOCUS_FILE}"
