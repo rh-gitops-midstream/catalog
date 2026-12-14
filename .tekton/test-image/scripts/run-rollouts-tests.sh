@@ -5,10 +5,17 @@ set -ex
 # Runs three test suites:
 #   1. argo-rollouts-manager E2E (cluster-scoped + namespace-scoped)
 #   2. upstream argoproj/argo-rollouts E2E
-#   3. rollouts-plugin-trafficrouter-openshift E2E
+#   3. rollouts-plugin-trafficrouter-openshift E2E (OpenShift only: it needs Routes)
+#
+# Runs on OpenShift with the operator installed by OLM, and on non-OpenShift clusters (xKS:
+# EKS, GKE, AKS) with the operator installed from the Helm chart. The difference is where
+# the Rollouts scope settings go: OLM installs take them on the Subscription, which OLM then
+# copies to the operator Deployment; Helm installs have no Subscription, so they are set on
+# the Deployment directly and restored to what the chart put there when the script ends.
 #
 # Env vars expected: KUBECONFIG
 # Env vars optional: TEST_REPO_URL, BRANCH (used to resolve commit pins from gitops-operator go.mod)
+#                    NON_OLM=true (set by the xKS leg) forces the Deployment path
 
 # shellcheck source=./lib/wait-for-resources.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/wait-for-resources.sh"
@@ -25,8 +32,28 @@ OPERATOR_NAMESPACE=${OPERATOR_NAMESPACE:-"openshift-operators"}
 # labelled for propagation (default "argo-rollouts"); upstream's runner exports it too.
 export OPERATOR_NAMESPACE
 
-SUBSCRIPTION_NAME=$(oc get subscription -n "$OPERATOR_NAMESPACE" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "openshift-gitops-operator")
-echo "Using subscription: ${SUBSCRIPTION_NAME} in ${OPERATOR_NAMESPACE}"
+OPERATOR_DEPLOYMENT=openshift-gitops-operator-controller-manager
+
+# "olm" when a Subscription manages the operator, "deployment" otherwise (Helm on xKS, or
+# NON_OLM=true). On a cluster without OLM `oc get subscription` fails outright, which is the
+# same answer as finding none.
+SUBSCRIPTION_NAME=""
+if [[ "${NON_OLM:-false}" != true ]]; then
+  SUBSCRIPTION_NAME=$(oc get subscription -n "$OPERATOR_NAMESPACE" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+fi
+if [[ -n "$SUBSCRIPTION_NAME" ]]; then
+  INSTALL_MODE=olm
+  echo "Using subscription: ${SUBSCRIPTION_NAME} in ${OPERATOR_NAMESPACE}"
+else
+  INSTALL_MODE=deployment
+  echo "No OLM Subscription for the operator (NON_OLM=${NON_OLM:-unset}): setting the Rollouts scope on deployment/${OPERATOR_DEPLOYMENT} in ${OPERATOR_NAMESPACE}"
+fi
+
+# Phase 3 tests the OpenShift Route traffic plugin, which needs the Route API.
+HAS_ROUTES=false
+if oc api-resources --api-group=route.openshift.io -o name 2>/dev/null | grep -q '^routes'; then
+  HAS_ROUTES=true
+fi
 
 # --- Helper functions ---
 
@@ -38,12 +65,42 @@ echo "Using subscription: ${SUBSCRIPTION_NAME} in ${OPERATOR_NAMESPACE}"
 CLUSTER_SCOPED_NAMESPACES="argo-rollouts,test-rom-ns-1,rom-ns-1,${OPERATOR_NAMESPACE}"
 ROLLOUTS_ENV_NAMES='["CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES","NAMESPACE_SCOPED_ARGO_ROLLOUTS"]'
 
+# Deployment path only: the Rollouts entries the chart installed (the 1.23 chart sets
+# CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES=openshift-gitops), put back by cleanup. OLM
+# restores its own from the CSV, so the OLM path does not need this.
+ORIGINAL_ROLLOUTS_ENV='[]'
+if [[ "$INSTALL_MODE" == deployment ]]; then
+  ORIGINAL_ROLLOUTS_ENV=$(oc get deployment "$OPERATOR_DEPLOYMENT" -n "$OPERATOR_NAMESPACE" -o json |
+    jq -c --argjson names "$ROLLOUTS_ENV_NAMES" \
+      '[.spec.template.spec.containers[0].env[]? | select(.name as $n | $names | index($n))]') || ORIGINAL_ROLLOUTS_ENV='[]'
+  echo "Rollouts settings on the operator Deployment before the run: ${ORIGINAL_ROLLOUTS_ENV}"
+fi
+
+# The Deployment path of set_rollouts_env: replaces the Rollouts entries of the manager
+# container's env with $1 and keeps every other entry, as the Subscription path does. A JSON
+# patch with a resourceVersion test, so a concurrent change to the Deployment fails the
+# patch rather than being overwritten.
+set_rollouts_env_on_deployment() {
+  local desired="$1" patch
+  patch=$(oc get deployment "$OPERATOR_DEPLOYMENT" -n "$OPERATOR_NAMESPACE" -o json |
+    jq -c --argjson names "$ROLLOUTS_ENV_NAMES" --argjson desired "$desired" '
+      .metadata.resourceVersion as $rv
+      | (((.spec.template.spec.containers[0].env // []) | map(select(.name as $n | $names | index($n) | not))) + $desired) as $env
+      | [{op: "test", path: "/metadata/resourceVersion", value: $rv},
+         {op: "add", path: "/spec/template/spec/containers/0/env", value: $env}]') || return
+  oc patch deployment "$OPERATOR_DEPLOYMENT" -n "$OPERATOR_NAMESPACE" --type json -p "$patch"
+}
+
 # Sets the Rollouts entries of the Subscription's env to $1 (a JSON array), keeping any
 # other entries. A merge patch replaces the whole env array, which is why the namespace-
 # scoped setup used to lose CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES="" when it set
 # NAMESPACE_SCOPED_ARGO_ROLLOUTS in a second patch. Ported from gitops-operator #1618.
 set_rollouts_env() {
   local desired="$1" patch
+  if [[ "$INSTALL_MODE" == deployment ]]; then
+    set_rollouts_env_on_deployment "$desired"
+    return
+  fi
   patch=$(oc get subscription "$SUBSCRIPTION_NAME" -n "$OPERATOR_NAMESPACE" -o json |
     jq -c --argjson names "$ROLLOUTS_ENV_NAMES" --argjson desired "$desired" '
       (((.spec.config.env // []) | map(select(.name as $n | $names | index($n) | not))) + $desired) as $env
@@ -67,6 +124,11 @@ wait_for_rollouts_env() {
             else
               (map(.value //= "") | sort_by(.name)) == ($desired | sort_by(.name))
             end' >/dev/null; then
+      # Our own patch starts the rollout on the Deployment path, so wait for the new pod to
+      # replace the old one; otherwise the check below can pass on the outgoing pod.
+      if [[ "$INSTALL_MODE" == deployment ]]; then
+        oc rollout status deployment "$OPERATOR_DEPLOYMENT" -n "$OPERATOR_NAMESPACE" --timeout=5m || return
+      fi
       wait_for_operator_pods "$OPERATOR_NAMESPACE"
       return
     fi
@@ -85,7 +147,9 @@ set_rollouts_scope() {
     namespace)
       desired='[{"name":"NAMESPACE_SCOPED_ARGO_ROLLOUTS","value":"true"},{"name":"CLUSTER_SCOPED_ARGO_ROLLOUTS_NAMESPACES","value":""}]' ;;
     cleanup)
-      desired='[]' ;;
+      # OLM: drop ours and let the CSV's defaults come back. Deployment: put the chart's back.
+      desired='[]'
+      [[ "$INSTALL_MODE" == deployment ]] && desired="$ORIGINAL_ROLLOUTS_ENV" ;;
   esac
   set_rollouts_env "$desired" && wait_for_rollouts_env "$scope" "$desired"
 }
@@ -291,6 +355,13 @@ run_phase "upstream argo-rollouts" "${RESULTS_DIR}/argo-rollouts-upstream.log" P
 
 # --- 3. rollouts-plugin-trafficrouter-openshift E2E tests ---
 
+total_phases=4
+if [[ "$HAS_ROUTES" != true ]]; then
+  # The plugin routes traffic through OpenShift Routes; without the Route API there is
+  # nothing for it to do and its e2e cannot create its fixtures. Not a failure.
+  total_phases=3
+  echo "=== Skipping the OpenShift route plugin E2E tests: no route.openshift.io API on this cluster ==="
+else
 echo "=== Running rollouts OpenShift route plugin E2E tests ==="
 
 kubectl delete ns argo-rollouts 2>/dev/null || true
@@ -316,13 +387,14 @@ drop_race_flag Makefile
 
 run_phase "rollouts-plugin-trafficrouter-openshift" "${RESULTS_DIR}/rollouts-plugin.log" \
   make test-e2e
+fi
 
 # --- Done ---
 
 go_cache_push "rollouts-${TARGET_ROLLOUT_MANAGER_COMMIT}"
 
 if [[ ${#failed_phases[@]} != 0 ]]; then
-  echo "ERROR: ${#failed_phases[@]} of 4 rollouts test phases failed:"
+  echo "ERROR: ${#failed_phases[@]} of ${total_phases} rollouts test phases failed:"
   printf '  - %s\n' "${failed_phases[@]}"
   exit 1
 fi
