@@ -75,7 +75,11 @@ SHARED_DIR="${SHARED_DIR:-/shared}"
 # cannot drift from the operator the way a hand-set branch can.
 unset BRANCH TEST_REPO_URL
 
-IMAGE="" VERSION="" FILTER="" PULL_SECRET_FILE=""
+# ARGOCD_VERSION (set by hive-suite-leg from the pipeline's ARGOCD_VERSION) pins the version
+# the suite and install.yaml are taken from, as --argocd-version does; empty means detect it
+# from the image under test. Pinning the nearest upstream ancestor tests the real image
+# against that ancestor's suite, for a build whose own version has no tag anyone can read.
+IMAGE="" VERSION="${ARGOCD_VERSION:-}" FILTER="" PULL_SECRET_FILE=""
 NO_DEPLOY=false RECOMPILE=false ALL=false
 SKIP_GPG="${ARGOCD_E2E_SKIP_GPG:-true}"
 # auto: skip on OpenShift, where upstream marks them broken, run them everywhere else.
@@ -84,6 +88,20 @@ PULL_SECRET=argocd-e2e-pull-secret PULL_SECRET_READY=false
 TIMEOUT="${ARGOCD_E2E_TEST_TIMEOUT:-60m}"
 CLI_IMAGE="${ARGOCD_CLI_IMAGE:-auto}"
 RELEASE_REPO="${RELEASE_REPO:-rh-gitops-midstream/release}"
+# Where the suite and install.yaml come from, as owner/name on GitHub. Empty means: the
+# upstream tag if there is one, otherwise MIDSTREAM_REPO at a branch or tag of the same name
+# (resolve_source_repo). A z-stream can ship security fixes upstream has not tagged yet --
+# GitOps 1.22.7 ships Argo CD v3.5.13 and 1.21.11 v3.4.19 (2026-12-14), which exist only as
+# branches of rh-gitops-midstream/argo-cd, upstream v3.5.12/v3.4.18 plus the fixes -- and
+# their suite has to come from there or the clone fails.
+SOURCE_REPO="${ARGOCD_E2E_SOURCE_REPO:-}"
+MIDSTREAM_REPO="${ARGOCD_E2E_MIDSTREAM_REPO:-rh-gitops-midstream/argo-cd}"
+# rh-gitops-midstream/argo-cd is private, so it is read with a token mounted into the leg
+# (hive-ops: Secret argocd-midstream-read, optional). The token never leaves this step: git
+# gets it through GIT_CONFIG_* environment variables and curl on stdin, never a command line,
+# and the test pod on the cluster under test receives the finished checkout (stage_source),
+# not the token.
+GITHUB_TOKEN_FILE="${ARGOCD_E2E_GITHUB_TOKEN_FILE:-/github-read/token}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 say() { echo; echo "=== $*"; }
@@ -152,6 +170,8 @@ cmd_setup() {
     [[ -n "$VERSION" ]] || die "could not read the Argo CD version; pass --argocd-version"
     echo "Argo CD ${VERSION}"
   fi
+  resolve_source_repo
+  echo "Suite and manifests from ${SOURCE_REPO}@${VERSION}"
 
   if [[ "$NO_DEPLOY" == false ]]; then
     deploy_argocd
@@ -161,6 +181,7 @@ cmd_setup() {
 
   deploy_e2e_server
   deploy_runner
+  stage_source
   say "Compiling the suite -- 10-15 minutes, once per pod"
   run_in_pod '^$'
   # follow() returns once the pod is done, however it ended. A compile that failed has to
@@ -194,6 +215,72 @@ operator_argocd_image() {
   fi
   [[ -z "$img" ]] || echo "Image ${img} (from the operator in ${OPERATOR_NS})" >&2
   echo "${img%% *}"
+}
+
+# Upstream when it has the tag; the midstream fork when only it has the version (see
+# SOURCE_REPO above). git ls-remote rather than the GitHub API: no token, no rate limit.
+have_token() { [[ -s "$GITHUB_TOKEN_FILE" ]]; }
+# git, authenticating to github.com with the token when there is one.
+gitx() {
+  if have_token; then
+    local auth
+    auth=$(printf 'x-access-token:%s' "$(tr -d '\n' < "$GITHUB_TOKEN_FILE")" | base64 -w0)
+    GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+      GIT_CONFIG_VALUE_0="Authorization: Basic ${auth}" git "$@"
+  else
+    GIT_TERMINAL_PROMPT=0 git "$@"
+  fi
+}
+
+resolve_source_repo() {
+  [[ -n "$SOURCE_REPO" ]] && return 0
+  if git ls-remote --exit-code "https://github.com/argoproj/argo-cd.git" "refs/tags/${VERSION}" >/dev/null 2>&1; then
+    SOURCE_REPO=argoproj/argo-cd
+  elif gitx ls-remote --exit-code "https://github.com/${MIDSTREAM_REPO}.git" \
+         "refs/heads/${VERSION}" "refs/tags/${VERSION}" >/dev/null 2>&1; then
+    SOURCE_REPO=$MIDSTREAM_REPO
+    echo "No upstream tag ${VERSION}: taking the suite from ${MIDSTREAM_REPO}@${VERSION}"
+  else
+    have_token || echo "(no token at ${GITHUB_TOKEN_FILE}: ${MIDSTREAM_REPO} is private and could not be checked)" >&2
+    die "${VERSION} is neither an argoproj/argo-cd tag nor a ${MIDSTREAM_REPO} branch or tag; set ARGOCD_E2E_SOURCE_REPO or pass --argocd-version"
+  fi
+}
+
+# A file from SOURCE_REPO at VERSION, with the token if there is one (raw.githubusercontent
+# serves private repos to a token).
+fetch_source_file() {
+  local url="https://raw.githubusercontent.com/${SOURCE_REPO:-argoproj/argo-cd}/${VERSION}/$1"
+  if [[ -n "${ARGOCD_E2E_STAGED_SOURCE:-}" ]]; then
+    cat "${ARGOCD_E2E_STAGED_SOURCE}/$1"
+  elif have_token && [[ "${SOURCE_REPO:-argoproj/argo-cd}" != argoproj/argo-cd ]]; then
+    printf 'header = "Authorization: token %s"\n' "$(tr -d '\n' < "$GITHUB_TOKEN_FILE")" | curl -fsSL -K - "$url"
+  else
+    curl -fsSL "$url"
+  fi
+}
+
+# For a private SOURCE_REPO: clone it here, with the token, and copy the checkout into the
+# test pod, which then compiles from it instead of cloning (see run.sh). Upstream and any
+# public fork are still cloned by the pod itself.
+stage_source() {
+  local t
+  # ARGOCD_E2E_STAGED_SOURCE: an argo-cd checkout already on disk here, for a run by hand
+  # whose operator can read the source but should not hand anything a token.
+  if [[ -n "${ARGOCD_E2E_STAGED_SOURCE:-}" ]]; then
+    [[ -f "${ARGOCD_E2E_STAGED_SOURCE}/VERSION" ]] || die "ARGOCD_E2E_STAGED_SOURCE=${ARGOCD_E2E_STAGED_SOURCE} is not an argo-cd checkout"
+    t=$(mktemp -d)
+    cp -a "$ARGOCD_E2E_STAGED_SOURCE" "$t/argo-cd"
+  else
+    [[ "${SOURCE_REPO:-argoproj/argo-cd}" != argoproj/argo-cd ]] && have_token || return 0
+    t=$(mktemp -d)
+    gitx clone --quiet --branch "$VERSION" --depth 1 "https://github.com/${SOURCE_REPO}.git" "$t/argo-cd" \
+      || { rm -rf "$t"; die "cloning ${SOURCE_REPO}@${VERSION} failed"; }
+  fi
+  oc exec -n "$NS" "$POD" -- rm -rf "${W}/argo-cd-staged"
+  tar -C "$t" -cf - argo-cd | oc exec -i -n "$NS" "$POD" -- bash -c "mkdir -p ${W}/argo-cd-staged && tar -C ${W}/argo-cd-staged -xf -" \
+    || { rm -rf "$t"; die "copying the ${SOURCE_REPO} checkout into ${POD} failed"; }
+  rm -rf "$t"
+  echo "Staged ${SOURCE_REPO}@${VERSION} into ${POD}; the pod compiles from it and gets no token"
 }
 
 server_version() {
@@ -448,7 +535,7 @@ subjects:
 EOF
 
   # --server-side: the applicationsets CRD blows the 256KB last-applied annotation on v3.x.
-  curl -fsSL "https://raw.githubusercontent.com/argoproj/argo-cd/${VERSION}/manifests/install.yaml" \
+  fetch_source_file manifests/install.yaml \
     | sed "s/namespace: argocd$/namespace: ${NS}/" \
     | oc apply --server-side --force-conflicts -n "$NS" -f - >/dev/null
   # Before `oc set image` below: a pod picks up its ServiceAccount's pull secrets at creation.
@@ -719,6 +806,7 @@ set -uo pipefail
 W=/opt/e2e-test; SRC=$W/argo-cd
 : "${ARGOCD_NAMESPACE:?must be passed in}"
 BRANCH="${BRANCH:-$(cat $W/branch 2>/dev/null)}"
+REPO="${SOURCE_REPO:-$(cat $W/repo 2>/dev/null)}"; REPO="${REPO:-argoproj/argo-cd}"
 export HOME=$W GOCACHE=$W/go-cache GOMODCACHE=$W/go-mod GOTOOLCHAIN=auto
 export GODEBUG="tarinsecurepath=0,zipinsecurepath=0" GIT_TERMINAL_PROMPT=0
 export PATH="$SRC/dist:/tmp/bin:$PATH"
@@ -730,11 +818,18 @@ git config --global user.name e2e
 if [[ ! -f $SRC/e2e.test ]]; then
   [[ -n "$BRANCH" ]] || { echo "ERROR: nothing compiled in this pod and no Argo CD version known -- run setup, or pass --argocd-version"; exit 1; }
   echo "$BRANCH" > $W/branch
+  echo "$REPO" > $W/repo
   # No e2e.test means no finished compile, so whatever checkout is here is from one that
   # died part way. Cloning over it fails ("destination path already exists"), and that is
   # how a single failed module download used to turn into a suite that never ran.
   rm -rf "$SRC"
-  git clone --branch "$BRANCH" --depth 1 https://github.com/argoproj/argo-cd.git "$SRC" || exit 1
+  # stage_source put a private source here; otherwise clone the public one.
+  if [[ -d $W/argo-cd-staged/argo-cd ]]; then
+    cp -a "$W/argo-cd-staged/argo-cd" "$SRC" || exit 1
+    echo "Compiling the staged checkout of ${REPO}@${BRANCH}"
+  else
+    git clone --branch "$BRANCH" --depth 1 "https://github.com/${REPO}.git" "$SRC" || exit 1
+  fi
   cd "$SRC" || exit 1
   V=$(cat VERSION 2>/dev/null || echo "$BRANCH"); V=${V#v}
   MOD=$(awk 'NR==1{print $2}' go.mod)
@@ -1055,6 +1150,7 @@ run_in_pod() {
   oc exec -n "$NS" "$POD" -- env \
       ARGOCD_NAMESPACE="$NS" \
       BRANCH="${VERSION:-}" \
+      SOURCE_REPO="${SOURCE_REPO:-}" \
       TEST_RUN_FILTER="$1" \
       ARGOCD_E2E_SKIP="${ARGOCD_E2E_SKIP:-}" \
       SKIP_LOCAL_ONLY="${SKIP_LOCAL_ONLY:-true}" \
@@ -1150,7 +1246,7 @@ case "$CMD" in
   run)      cmd_run ;;
   logs)     follow ;;
   list)     push_runner_script
-            oc exec -n "$NS" "$POD" -- env ARGOCD_NAMESPACE="$NS" BRANCH="${VERSION:-}" \
+            oc exec -n "$NS" "$POD" -- env ARGOCD_NAMESPACE="$NS" BRANCH="${VERSION:-}" SOURCE_REPO="${SOURCE_REPO:-}" \
               TEST_RUN_FILTER="${FILTER:-.}" SKIP_LOCAL_ONLY="${SKIP_LOCAL_ONLY:-true}" \
               LIST_ONLY=1 bash "${W}/run.sh" ;;
             # The bracket keeps each pattern from matching this very command line -- pkill
