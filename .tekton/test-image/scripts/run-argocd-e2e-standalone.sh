@@ -250,7 +250,9 @@ resolve_source_repo() {
 # serves private repos to a token).
 fetch_source_file() {
   local url="https://raw.githubusercontent.com/${SOURCE_REPO:-argoproj/argo-cd}/${VERSION}/$1"
-  if have_token && [[ "${SOURCE_REPO:-argoproj/argo-cd}" != argoproj/argo-cd ]]; then
+  if [[ -n "${ARGOCD_E2E_STAGED_SOURCE:-}" ]]; then
+    cat "${ARGOCD_E2E_STAGED_SOURCE}/$1"
+  elif have_token && [[ "${SOURCE_REPO:-argoproj/argo-cd}" != argoproj/argo-cd ]]; then
     printf 'header = "Authorization: token %s"\n' "$(tr -d '\n' < "$GITHUB_TOKEN_FILE")" | curl -fsSL -K - "$url"
   else
     curl -fsSL "$url"
@@ -261,11 +263,19 @@ fetch_source_file() {
 # test pod, which then compiles from it instead of cloning (see run.sh). Upstream and any
 # public fork are still cloned by the pod itself.
 stage_source() {
-  [[ "${SOURCE_REPO:-argoproj/argo-cd}" != argoproj/argo-cd ]] && have_token || return 0
   local t
-  t=$(mktemp -d)
-  gitx clone --quiet --branch "$VERSION" --depth 1 "https://github.com/${SOURCE_REPO}.git" "$t/argo-cd" \
-    || { rm -rf "$t"; die "cloning ${SOURCE_REPO}@${VERSION} failed"; }
+  # ARGOCD_E2E_STAGED_SOURCE: an argo-cd checkout already on disk here, for a run by hand
+  # whose operator can read the source but should not hand anything a token.
+  if [[ -n "${ARGOCD_E2E_STAGED_SOURCE:-}" ]]; then
+    [[ -f "${ARGOCD_E2E_STAGED_SOURCE}/VERSION" ]] || die "ARGOCD_E2E_STAGED_SOURCE=${ARGOCD_E2E_STAGED_SOURCE} is not an argo-cd checkout"
+    t=$(mktemp -d)
+    cp -a "$ARGOCD_E2E_STAGED_SOURCE" "$t/argo-cd"
+  else
+    [[ "${SOURCE_REPO:-argoproj/argo-cd}" != argoproj/argo-cd ]] && have_token || return 0
+    t=$(mktemp -d)
+    gitx clone --quiet --branch "$VERSION" --depth 1 "https://github.com/${SOURCE_REPO}.git" "$t/argo-cd" \
+      || { rm -rf "$t"; die "cloning ${SOURCE_REPO}@${VERSION} failed"; }
+  fi
   oc exec -n "$NS" "$POD" -- rm -rf "${W}/argo-cd-staged"
   tar -C "$t" -cf - argo-cd | oc exec -i -n "$NS" "$POD" -- bash -c "mkdir -p ${W}/argo-cd-staged && tar -C ${W}/argo-cd-staged -xf -" \
     || { rm -rf "$t"; die "copying the ${SOURCE_REPO} checkout into ${POD} failed"; }
