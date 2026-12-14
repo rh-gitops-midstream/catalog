@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Argo CD agent smoke test for OpenShift GitOps, across two clusters (or one).
+# Argo CD agent tests for OpenShift GitOps, across two clusters (or one).
+#
+# MODE=smoke (default): a quick end-to-end check, described below.
+# MODE=thorough: the same setup with upstream's names, then the argocd-agent project's own
+#   e2e suites (github.com/argoproj-labs/argocd-agent, test/e2e) run against it. See
+#   "Thorough mode" further down.
 #
 # Sets up an Argo CD agent principal on one cluster and a managed and an autonomous agent on
 # another, the way the operator's own e2e test 1-053 does, but with plain shell and kubectl
@@ -42,6 +47,28 @@
 #   TIMEOUT                seconds to wait for each condition (default 300)
 #   KEEP=true              leave everything in place for debugging (no cleanup)
 #
+# Thorough mode (MODE=thorough):
+#   Deploys with the names upstream's fixture hardcodes: ArgoCD instances named "argocd" in
+#   argocd-principal (principal cluster), argocd-managed and argocd-autonomous (agent cluster),
+#   agents named agent-managed and agent-autonomous. Adds what upstream's dev environment
+#   configures (permissive default AppProjects, exec enabled, admin RBAC, the
+#   argocd-initial-admin-secret and argocd-redis secrets under upstream's names), writes a
+#   kubeconfig with the vcluster-control-plane / vcluster-agent-managed /
+#   vcluster-agent-autonomous contexts the fixture looks for, port-forwards the principal's
+#   argocd-server and both Redis instances to localhost, clones argocd-agent at
+#   AGENT_E2E_REF, adds env overrides for those addresses to its fixture, and runs
+#   go test with ARGOCD_AGENT_IN_CLUSTER=true (tests that need to stop/start local
+#   processes skip themselves). Suites that need fault injection (resync), SPIFFE, TLS hot
+#   reload, self-registration or destination-based mapping are not in the default list.
+#   AGENT_E2E_REF          argocd-agent tag/commit matching the agent the build ships
+#                          (default v0.11.1, GitOps 1.23)
+#   AGENT_E2E_TESTS        space-separated test functions to run (default: the curated list)
+#   AGENT_E2E_TIMEOUT      go test -timeout (default 90m)
+#   RESULTS_DIR            where the go test log is kept (default /tmp/argocd-agent-e2e-results)
+#   Needs also: git, go (GOTOOLCHAIN=auto fetches the version upstream needs).
+#   Note: upstream's tests also create namespaces such as guestbook on the agent cluster;
+#   those are not removed.
+#
 # Requires: bash, kubectl, OpenSSL 1.1.1+ (not macOS LibreSSL: brew install openssl@3), jq,
 # base64. Exit code 0 means every check passed.
 
@@ -57,13 +84,33 @@ APP_PATH="${APP_PATH:-guestbook}"
 TIMEOUT="${TIMEOUT:-300}"
 KEEP="${KEEP:-false}"
 
-HUB=argocd-hub          # principal ArgoCD instance name
-SPOKE=argocd-spoke      # agent ArgoCD instance name (one per agent namespace)
-NS_PRINCIPAL="${NAME_PREFIX}-principal"
-AGENT_MANAGED="${NAME_PREFIX}-managed"          # agent name = its namespace on the hub
-AGENT_AUTONOMOUS="${NAME_PREFIX}-autonomous"
-NS_MANAGED_AGENT="${NAME_PREFIX}-managed-agent"
-NS_AUTONOMOUS_AGENT="${NAME_PREFIX}-autonomous-agent"
+MODE="${MODE:-smoke}"
+case "$MODE" in smoke|thorough) ;; *) echo "ERROR: MODE must be smoke or thorough" >&2; exit 2 ;; esac
+AGENT_E2E_REF="${AGENT_E2E_REF:-v0.11.1}"
+AGENT_E2E_TIMEOUT="${AGENT_E2E_TIMEOUT:-90m}"
+RESULTS_DIR="${RESULTS_DIR:-/tmp/argocd-agent-e2e-results}"
+# Upstream suites that work against operator-managed components (see "Thorough mode").
+AGENT_E2E_TESTS="${AGENT_E2E_TESTS:-TestBasicTestSuite TestApplicationSuite TestAppProjectTestSuite \
+TestSyncTestSuite TestDeleteTestSuite TestRepositoryTestSuite TestRepoCredsTestSuite TestGPGKeyTestSuite \
+TestSkipSyncTestSuite TestResourceTrackingTestSuite TestRecreateActionTestSuite TestLogsStreamingTestSuite \
+TestRedisProxyTestSuite TestResourceProxyTestSuite TestTerminalStreamingTestSuite TestAdoptionTestSuite \
+TestBlocklistTestSuite TestCacheTestSuite TestClusterTestSuite TestHTTP1DowngradeTestSuite}"
+
+if [[ "$MODE" == thorough ]]; then
+  # The names upstream's e2e fixture hardcodes (test/e2e/fixture).
+  HUB=argocd; SPOKE=argocd
+  NS_PRINCIPAL="argocd-principal"
+  AGENT_MANAGED="agent-managed"; AGENT_AUTONOMOUS="agent-autonomous"
+  NS_MANAGED_AGENT="argocd-managed"; NS_AUTONOMOUS_AGENT="argocd-autonomous"
+else
+  HUB=argocd-hub          # principal ArgoCD instance name
+  SPOKE=argocd-spoke      # agent ArgoCD instance name (one per agent namespace)
+  NS_PRINCIPAL="${NAME_PREFIX}-principal"
+  AGENT_MANAGED="${NAME_PREFIX}-managed"          # agent name = its namespace on the hub
+  AGENT_AUTONOMOUS="${NAME_PREFIX}-autonomous"
+  NS_MANAGED_AGENT="${NAME_PREFIX}-managed-agent"
+  NS_AUTONOMOUS_AGENT="${NAME_PREFIX}-autonomous-agent"
+fi
 NS_APP_MANAGED="${NAME_PREFIX}-app-managed"
 NS_APP_AUTONOMOUS="${NAME_PREFIX}-app-autonomous"
 PROJECT="agent-smoke-project"
@@ -195,8 +242,10 @@ join_ns() { local out; out=$(printf '%s\n' "$@" | sed 's/^ *//;s/ *$//' | awk 'N
 # --------------------------------------------------------------- cleanup -------
 WORK=$(mktemp -d); chmod 700 "$WORK"
 CHANGED_CCN=()
+PF_PIDS=()
 cleanup() {
-  local rc=$?
+  local rc=$? pid
+  for pid in "${PF_PIDS[@]+"${PF_PIDS[@]}"}"; do pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null; done
   rm -rf "$WORK"
   if [[ "$KEEP" == true ]]; then
     echo; echo "KEEP=true: leaving the test resources and operator setting in place"
@@ -214,8 +263,10 @@ cleanup() {
   A delete ns "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT" "$NS_APP_MANAGED" "$NS_APP_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
   P delete ns "$NS_PRINCIPAL" "$AGENT_MANAGED" "$AGENT_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
   A delete clusterrolebinding "${NS_MANAGED_AGENT}-admin" "${NS_AUTONOMOUS_AGENT}-admin" --ignore-not-found >/dev/null 2>&1
+  P delete clusterrolebinding "${NS_PRINCIPAL}-server-exec" --ignore-not-found >/dev/null 2>&1
+  P delete clusterrole "${NS_PRINCIPAL}-server-exec" --ignore-not-found >/dev/null 2>&1
   local side
-  for side in "${CHANGED_CCN[@]}"; do
+  for side in "${CHANGED_CCN[@]+"${CHANGED_CCN[@]}"}"; do
     local orig
     if [[ $(sv OP_MODE "$side") == olm ]]; then orig=$(sv ORIG_SUB_CCN "$side"); else orig=$(sv ORIG_CCN "$side"); fi
     set_ccn "$side" "$orig" && echo "restored ARGOCD_CLUSTER_CONFIG_NAMESPACES on the $(side_name "$side") cluster (${orig:-removed our override})"
@@ -233,17 +284,28 @@ done
 for ns in "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT"; do
   A create ns "$ns" --dry-run=client -o yaml | A apply -f - >/dev/null
 done
-for ns in "$NS_APP_MANAGED" "$NS_APP_AUTONOMOUS"; do
-  A create ns "$ns" --dry-run=client -o yaml | A apply -f - >/dev/null
-  A label ns "$ns" argocd.argoproj.io/managed-by-cluster-argocd="$SPOKE" --overwrite >/dev/null
-done
+if [[ "$MODE" == smoke ]]; then
+  for ns in "$NS_APP_MANAGED" "$NS_APP_AUTONOMOUS"; do
+    A create ns "$ns" --dry-run=client -o yaml | A apply -f - >/dev/null
+    A label ns "$ns" argocd.argoproj.io/managed-by-cluster-argocd="$SPOKE" --overwrite >/dev/null
+  done
+fi
 # As in 1-053: the gitops-operator narrows the application controller's cluster role, so
-# the agents' controllers get admin to deploy the app.
+# the agents' controllers get admin to deploy the app. Thorough mode gives cluster-admin, as
+# upstream's dev environment does: its suites create namespaces and cluster-scoped objects.
+AGENT_CONTROLLER_ROLE="admin"; [[ "$MODE" == thorough ]] && AGENT_CONTROLLER_ROLE="cluster-admin"
 for ns in "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT"; do
-  A create clusterrolebinding "${ns}-admin" --clusterrole=admin \
+  A create clusterrolebinding "${ns}-admin" --clusterrole="$AGENT_CONTROLLER_ROLE" \
     --serviceaccount="${ns}:${SPOKE}-argocd-application-controller" --dry-run=client -o yaml | A apply -f - >/dev/null
 done
-echo "principal: $NS_PRINCIPAL, $AGENT_MANAGED, $AGENT_AUTONOMOUS; agents: $NS_MANAGED_AGENT, $NS_AUTONOMOUS_AGENT, $NS_APP_MANAGED, $NS_APP_AUTONOMOUS"
+if [[ "$MODE" == thorough ]]; then
+  # Upstream's control plane lets argocd-server exec into pods (terminal suite).
+  P create clusterrole "${NS_PRINCIPAL}-server-exec" --verb=create --resource=pods/exec \
+    --dry-run=client -o yaml | P apply -f - >/dev/null
+  P create clusterrolebinding "${NS_PRINCIPAL}-server-exec" --clusterrole="${NS_PRINCIPAL}-server-exec" \
+    --serviceaccount="${NS_PRINCIPAL}:${HUB}-argocd-server" --dry-run=client -o yaml | P apply -f - >/dev/null
+fi
+echo "principal: $NS_PRINCIPAL, $AGENT_MANAGED, $AGENT_AUTONOMOUS; agents: $NS_MANAGED_AGENT, $NS_AUTONOMOUS_AGENT$([[ $MODE == smoke ]] && echo ", $NS_APP_MANAGED, $NS_APP_AUTONOMOUS")"
 
 step "Operator: allow cluster-scoped instances in the test namespaces"
 if [[ $SAME_CLUSTER == true ]]; then
@@ -258,6 +320,18 @@ fi
 echo "done"
 
 # -------------------------------------------------------------- principal -------
+# Thorough mode: what upstream's control plane sets in argocd-cm / argocd-rbac-cm.
+thorough_principal_extras() {
+  [[ "$MODE" == thorough ]] || return 0
+  cat <<'EOT'
+  extraConfig:
+    exec.enabled: "true"
+  rbac:
+    defaultPolicy: role:admin
+    policy: |
+      p, role:admin, exec, create, */*, allow
+EOT
+}
 step "Principal: ArgoCD '$HUB' in $NS_PRINCIPAL (Service $PRINCIPAL_SERVICE_TYPE)"
 cat <<EOF | P apply -f - >/dev/null
 apiVersion: argoproj.io/v1beta1
@@ -271,6 +345,7 @@ spec:
   sourceNamespaces:
     - ${AGENT_MANAGED}
     - ${AGENT_AUTONOMOUS}
+$(thorough_principal_extras)
   argoCDAgent:
     principal:
       enabled: true
@@ -475,30 +550,147 @@ spec:
 EOF
 }
 
-step "Managed mode: Application created on the principal, deployed by the agent"
-project_manifest "$NS_PRINCIPAL" "[{name: ${AGENT_MANAGED}, namespace: ${NS_APP_MANAGED}, server: '*'}]" \
-  "[${AGENT_MANAGED}, ${AGENT_AUTONOMOUS}]" | P apply -f - >/dev/null
-app_manifest guestbook-managed "$AGENT_MANAGED" "{name: ${AGENT_MANAGED}, namespace: ${NS_APP_MANAGED}}" | P apply -f - >/dev/null
-if wait_for "guestbook-managed Synced/Healthy on the principal" app_is P guestbook-managed "$AGENT_MANAGED"; then
-  pass "managed: Application Synced/Healthy on the principal"
-else
-  fail "managed: Application on the principal is '$(app_status P guestbook-managed "$AGENT_MANAGED")'"
-  P get applications.argoproj.io guestbook-managed -n "$AGENT_MANAGED" -o jsonpath='{.status.conditions}{"\n"}' 2>&1 | head -5
-fi
-A get applications.argoproj.io guestbook-managed -n "$NS_MANAGED_AGENT" >/dev/null 2>&1 \
-  && pass "managed: the agent received the Application" || fail "managed: no Application on the agent cluster"
-wait_for "guestbook deployment on the agent cluster" A rollout status deploy/guestbook-ui -n "$NS_APP_MANAGED" --timeout=10s \
-  && pass "managed: guestbook running on the agent cluster" || fail "managed: guestbook not running on the agent cluster"
+smoke_apps() {
+  step "Managed mode: Application created on the principal, deployed by the agent"
+  project_manifest "$NS_PRINCIPAL" "[{name: ${AGENT_MANAGED}, namespace: ${NS_APP_MANAGED}, server: '*'}]" \
+    "[${AGENT_MANAGED}, ${AGENT_AUTONOMOUS}]" | P apply -f - >/dev/null
+  app_manifest guestbook-managed "$AGENT_MANAGED" "{name: ${AGENT_MANAGED}, namespace: ${NS_APP_MANAGED}}" | P apply -f - >/dev/null
+  if wait_for "guestbook-managed Synced/Healthy on the principal" app_is P guestbook-managed "$AGENT_MANAGED"; then
+    pass "managed: Application Synced/Healthy on the principal"
+  else
+    fail "managed: Application on the principal is '$(app_status P guestbook-managed "$AGENT_MANAGED")'"
+    P get applications.argoproj.io guestbook-managed -n "$AGENT_MANAGED" -o jsonpath='{.status.conditions}{"\n"}' 2>&1 | head -5
+  fi
+  A get applications.argoproj.io guestbook-managed -n "$NS_MANAGED_AGENT" >/dev/null 2>&1 \
+    && pass "managed: the agent received the Application" || fail "managed: no Application on the agent cluster"
+  wait_for "guestbook deployment on the agent cluster" A rollout status deploy/guestbook-ui -n "$NS_APP_MANAGED" --timeout=10s \
+    && pass "managed: guestbook running on the agent cluster" || fail "managed: guestbook not running on the agent cluster"
 
-step "Autonomous mode: Application created on the agent, reported to the principal"
-project_manifest "$NS_AUTONOMOUS_AGENT" "[{namespace: ${NS_APP_AUTONOMOUS}, server: '*'}]" "[]" | A apply -f - >/dev/null
-app_manifest guestbook-autonomous "$NS_AUTONOMOUS_AGENT" "{server: 'https://kubernetes.default.svc', namespace: ${NS_APP_AUTONOMOUS}}" | A apply -f - >/dev/null
-wait_for "guestbook-autonomous Synced/Healthy on the agent" app_is A guestbook-autonomous "$NS_AUTONOMOUS_AGENT" \
-  && pass "autonomous: Application Synced/Healthy on the agent" \
-  || fail "autonomous: Application on the agent is '$(app_status A guestbook-autonomous "$NS_AUTONOMOUS_AGENT")'"
-wait_for "guestbook-autonomous Synced/Healthy on the principal" app_is P guestbook-autonomous "$AGENT_AUTONOMOUS" \
-  && pass "autonomous: Application visible and Synced/Healthy on the principal" \
-  || fail "autonomous: Application on the principal is '$(app_status P guestbook-autonomous "$AGENT_AUTONOMOUS")'"
+  step "Autonomous mode: Application created on the agent, reported to the principal"
+  project_manifest "$NS_AUTONOMOUS_AGENT" "[{namespace: ${NS_APP_AUTONOMOUS}, server: '*'}]" "[]" | A apply -f - >/dev/null
+  app_manifest guestbook-autonomous "$NS_AUTONOMOUS_AGENT" "{server: 'https://kubernetes.default.svc', namespace: ${NS_APP_AUTONOMOUS}}" | A apply -f - >/dev/null
+  wait_for "guestbook-autonomous Synced/Healthy on the agent" app_is A guestbook-autonomous "$NS_AUTONOMOUS_AGENT" \
+    && pass "autonomous: Application Synced/Healthy on the agent" \
+    || fail "autonomous: Application on the agent is '$(app_status A guestbook-autonomous "$NS_AUTONOMOUS_AGENT")'"
+  wait_for "guestbook-autonomous Synced/Healthy on the principal" app_is P guestbook-autonomous "$AGENT_AUTONOMOUS" \
+    && pass "autonomous: Application visible and Synced/Healthy on the principal" \
+    || fail "autonomous: Application on the principal is '$(app_status P guestbook-autonomous "$AGENT_AUTONOMOUS")'"
+}
+
+# ------------------------------------------------------------- thorough -------
+# KARGS: kubectl flags for one side, so background processes are kubectl itself (killable).
+kube_args() {
+  if [[ $1 == P ]]; then
+    KARGS=(--kubeconfig "$PRINCIPAL_KUBECONFIG"); [[ -n "$PRINCIPAL_CONTEXT" ]] && KARGS+=(--context "$PRINCIPAL_CONTEXT")
+  else
+    KARGS=(--kubeconfig "$AGENT_KUBECONFIG"); [[ -n "$AGENT_CONTEXT" ]] && KARGS+=(--context "$AGENT_CONTEXT")
+  fi
+}
+local_port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+# port_forward <side> <ns> <svc> <local port> <remote port>: kept up for the whole run.
+port_forward() {
+  local side=$1 ns=$2 svc=$3 lport=$4 rport=$5
+  kube_args "$side"
+  ( while :; do kubectl "${KARGS[@]}" port-forward -n "$ns" "svc/$svc" "$lport:$rport" --address 127.0.0.1 \
+        >>"$WORK/pf-$lport.log" 2>&1; sleep 1; done ) &
+  PF_PIDS+=($!)
+  wait_for "port-forward of $svc on 127.0.0.1:$lport" local_port_open "$lport"
+}
+# copy_secret_key <side> <ns> <from secret> <from key> <to secret> <to key>
+copy_secret_key() {
+  local side=$1 ns=$2
+  $side get secret "$3" -n "$ns" -o json | jq --arg k "$4" --arg name "$5" --arg nk "$6" --arg ns "$ns" \
+    '{apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {name: $name, namespace: $ns}, data: {($nk): .data[$k]}}
+     | if .data[$nk] == null then error("key \($k) missing in \($ns)") else . end' | $side apply -f - >/dev/null
+}
+# The kubeconfig context for one side, renamed to the name upstream's fixture looks for.
+context_as() { # side name out
+  kube_args "$1"
+  kubectl "${KARGS[@]}" config view --raw --minify --flatten -o json | jq --arg n "$2" '
+    .clusters[0].name = $n | .users[0].name = $n | .contexts[0].name = $n
+    | .contexts[0].context.cluster = $n | .contexts[0].context.user = $n | .["current-context"] = $n' > "$3"
+}
+# Adds env overrides for the addresses the fixture otherwise takes from LoadBalancer status,
+# so the run needs no extra load balancers: principal argocd-server and both Redis instances
+# are reached through port-forwards. Fails loudly if upstream's code has moved.
+patch_fixture() {
+  local f=test/e2e/fixture
+  awk '{print} /^\tvar redisTLSEnabled bool$/ {n++; v = (n == 1 ? "E2E_MANAGED_REDIS_ADDR" : "E2E_PRINCIPAL_REDIS_ADDR");
+       printf "\tif v := os.Getenv(\"%s\"); v != \"\" {\n\t\tredisAddr = v\n\t}\n", v}' "$f/cluster.go" > "$f/cluster.go.new" \
+    && mv "$f/cluster.go.new" "$f/cluster.go"
+  if ! grep -qE '^[[:space:]]+"os"$' "$f/argoclient.go"; then
+    awk '{print} /^import \($/ && !done {print "\t\"os\""; done=1}' "$f/argoclient.go" > "$f/argoclient.go.new" \
+      && mv "$f/argoclient.go.new" "$f/argoclient.go"
+  fi
+  awk '{print} /^func GetArgoCDServerEndpoint\(k8sClient KubeClient\) \(string, error\) \{$/ {
+       print "\tif v := os.Getenv(\"E2E_ARGOCD_SERVER_ENDPOINT\"); v != \"\" {\n\t\treturn v, nil\n\t}"}' "$f/argoclient.go" > "$f/argoclient.go.new" \
+    && mv "$f/argoclient.go.new" "$f/argoclient.go"
+  [[ $(grep -c 'E2E_MANAGED_REDIS_ADDR\|E2E_PRINCIPAL_REDIS_ADDR' "$f/cluster.go") == 2 &&
+     $(grep -c 'E2E_ARGOCD_SERVER_ENDPOINT' "$f/argoclient.go") == 1 ]]
+}
+
+thorough_run() {
+  local tool
+  for tool in git go; do command -v "$tool" >/dev/null 2>&1 || die "$tool is required for MODE=thorough"; done
+
+  step "Thorough: what upstream's dev environment sets up"
+  local side ns
+  for pair in "P $NS_PRINCIPAL" "A $NS_MANAGED_AGENT" "A $NS_AUTONOMOUS_AGENT"; do
+    side=${pair%% *}; ns=${pair#* }
+    wait_for "AppProject default in $ns" $side get appproject default -n "$ns" || die "no default AppProject in $ns"
+    cat <<EOF | $side apply -f - >/dev/null
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: ${ns}
+spec:
+  clusterResourceWhitelist: [{group: "*", kind: "*"}]
+  destinations: [{namespace: "*", server: "*"}]
+  sourceNamespaces: ["*"]
+  sourceRepos: ["*"]
+EOF
+  done
+  # Upstream's names for the admin password and the Redis password.
+  copy_secret_key P "$NS_PRINCIPAL" "${HUB}-cluster" admin.password argocd-initial-admin-secret password || die "admin password"
+  copy_secret_key P "$NS_PRINCIPAL" "${HUB}-redis-initial-password" auth argocd-redis auth || die "principal Redis password"
+  copy_secret_key A "$NS_MANAGED_AGENT" "${SPOKE}-redis-initial-password" auth argocd-redis auth || die "managed agent Redis password"
+  echo "default AppProjects opened up; argocd-initial-admin-secret and argocd-redis secrets in place"
+
+  step "Thorough: port-forwards and kubeconfig for upstream's fixture"
+  port_forward P "$NS_PRINCIPAL" "${HUB}-server" 18443 443 || die "argocd-server port-forward"
+  port_forward P "$NS_PRINCIPAL" "${HUB}-redis" 16379 6379 || die "principal Redis port-forward"
+  port_forward A "$NS_MANAGED_AGENT" "${SPOKE}-redis" 26379 6379 || die "managed agent Redis port-forward"
+  context_as P vcluster-control-plane "$WORK/kc-cp.json" && context_as A vcluster-agent-managed "$WORK/kc-am.json" \
+    && context_as A vcluster-agent-autonomous "$WORK/kc-aa.json" || die "could not build the fixture kubeconfig"
+  KUBECONFIG="$WORK/kc-cp.json:$WORK/kc-am.json:$WORK/kc-aa.json" kubectl config view --raw --flatten > "$WORK/e2e-kubeconfig" \
+    || die "could not merge the fixture kubeconfig"
+  chmod 600 "$WORK/e2e-kubeconfig"
+  echo "argocd-server 127.0.0.1:18443, principal Redis 127.0.0.1:16379, managed agent Redis 127.0.0.1:26379"
+
+  step "Thorough: argocd-agent ${AGENT_E2E_REF} e2e suites"
+  ( cd "$WORK" && git clone -q --depth 1 --branch "$AGENT_E2E_REF" https://github.com/argoproj-labs/argocd-agent.git 2>/dev/null \
+      || { git clone -q https://github.com/argoproj-labs/argocd-agent.git && git -C argocd-agent checkout -q "$AGENT_E2E_REF"; } ) \
+    || die "could not check out argocd-agent ${AGENT_E2E_REF}"
+  ( cd "$WORK/argocd-agent" && patch_fixture ) || die "could not add the endpoint overrides to upstream's fixture (has test/e2e/fixture changed?)"
+  mkdir -p "$RESULTS_DIR"
+  local regex rc
+  regex="^($(printf '%s\n' $AGENT_E2E_TESTS | paste -sd'|' -))\$"
+  echo "go test -run '$regex' (log: $RESULTS_DIR/go-test.log)"
+  ( cd "$WORK/argocd-agent" && KUBECONFIG="$WORK/e2e-kubeconfig" ARGOCD_AGENT_IN_CLUSTER=true GOTOOLCHAIN=auto \
+      E2E_ARGOCD_SERVER_ENDPOINT=127.0.0.1:18443 E2E_PRINCIPAL_REDIS_ADDR=127.0.0.1:16379 E2E_MANAGED_REDIS_ADDR=127.0.0.1:26379 \
+      go test -count=1 -v -timeout "$AGENT_E2E_TIMEOUT" -run "$regex" ./test/e2e/ ) 2>&1 | tee "$RESULTS_DIR/go-test.log"
+  rc=${PIPESTATUS[0]}
+  local npass nfail nskip
+  npass=$(grep -c -E '^ +--- PASS:' "$RESULTS_DIR/go-test.log"); nfail=$(grep -c -E '^ +--- FAIL:' "$RESULTS_DIR/go-test.log")
+  nskip=$(grep -c -E '^ +--- SKIP:' "$RESULTS_DIR/go-test.log")
+  echo; echo "upstream e2e: ${npass} passed, ${nfail} failed, ${nskip} skipped (go test exit ${rc})"
+  grep -E '^ +--- FAIL:' "$RESULTS_DIR/go-test.log" | sed 's/^ */  /'
+  if [[ $rc -eq 0 ]]; then pass "argocd-agent ${AGENT_E2E_REF} e2e: ${npass} passed, ${nskip} skipped"
+  else fail "argocd-agent ${AGENT_E2E_REF} e2e: ${nfail} failed (see $RESULTS_DIR/go-test.log)"; fi
+}
+
+if [[ "$MODE" == thorough ]]; then thorough_run; else smoke_apps; fi
 
 # ----------------------------------------------------------------- result -------
 echo; echo "=== Result: ${#PASSED[@]} passed, ${#FAILED[@]} failed"
