@@ -75,7 +75,11 @@ SHARED_DIR="${SHARED_DIR:-/shared}"
 # cannot drift from the operator the way a hand-set branch can.
 unset BRANCH TEST_REPO_URL
 
-IMAGE="" VERSION="" FILTER="" PULL_SECRET_FILE=""
+# ARGOCD_VERSION (set by hive-suite-leg from the pipeline's ARGOCD_VERSION) pins the version
+# the suite and install.yaml are taken from, as --argocd-version does; empty means detect it
+# from the image under test. Pinning the nearest upstream ancestor tests the real image
+# against that ancestor's suite, for a build whose own version has no tag anyone can read.
+IMAGE="" VERSION="${ARGOCD_VERSION:-}" FILTER="" PULL_SECRET_FILE=""
 NO_DEPLOY=false RECOMPILE=false ALL=false
 SKIP_GPG="${ARGOCD_E2E_SKIP_GPG:-true}"
 # auto: skip on OpenShift, where upstream marks them broken, run them everywhere else.
