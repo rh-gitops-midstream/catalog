@@ -76,6 +76,45 @@ if [[ "$INSTALL_MODE" == deployment ]]; then
   echo "Rollouts settings on the operator Deployment before the run: ${ORIGINAL_ROLLOUTS_ENV}"
 fi
 
+# A complete monitoring.coreos.com API for the duration of the run, on clusters that have none.
+# argo-rollouts-manager's hack/run-rollouts-manager-e2e-tests.sh installs the ServiceMonitor CRD
+# and nothing else. The GitOps operator decides at startup whether to watch Prometheus resources
+# by checking for the API *group* (verifyPrometheusAPI), then watches both Prometheus and
+# ServiceMonitor; with only ServiceMonitor present the Prometheus watch never syncs and the
+# operator exits and crash-loops. Every scope change below restarts it, so on xKS that left it
+# down for the whole run (xks-gke-rollouts-8jkf8 / xks-eks-rollouts-ltx6g, 2026-12-15: all
+# rollouts-manager specs timed out with an empty RolloutManager phase, 13-15 restarts). So
+# when the group is absent, install both CRDs, from the same prometheus-operator release
+# upstream's script uses, before the first restart, and remove them in cleanup before the
+# last one. Clusters that already serve the group (OpenShift) are left alone.
+MONITORING_CRD_BASE=https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/release-0.52/example/prometheus-operator-crd
+ADDED_MONITORING_CRDS=()
+if ! oc api-resources --api-group=monitoring.coreos.com -o name 2>/dev/null | grep -q .; then
+  for crd in servicemonitors prometheuses; do
+    # Server-side: the Prometheus CRD is too large for client-side apply's annotation.
+    if oc apply --server-side --force-conflicts -f "${MONITORING_CRD_BASE}/monitoring.coreos.com_${crd}.yaml" >/dev/null; then
+      ADDED_MONITORING_CRDS+=("${crd}.monitoring.coreos.com")
+    fi
+  done
+  if [[ ${#ADDED_MONITORING_CRDS[@]} -eq 2 ]] &&
+     oc wait --for=condition=Established crd "${ADDED_MONITORING_CRDS[@]}" --timeout=60s >/dev/null; then
+    echo "No monitoring.coreos.com API on this cluster: installed ServiceMonitor and Prometheus CRDs for the run"
+  else
+    # Half an API is exactly the state that crash-loops the operator: take back what was added.
+    echo "::warning::could not install both monitoring.coreos.com CRDs; removing what was added"
+    [[ ${#ADDED_MONITORING_CRDS[@]} -gt 0 ]] && oc delete crd "${ADDED_MONITORING_CRDS[@]}" --ignore-not-found >/dev/null
+    ADDED_MONITORING_CRDS=()
+  fi
+fi
+
+remove_added_monitoring_crds() {
+  [[ ${#ADDED_MONITORING_CRDS[@]} -gt 0 ]] || return 0
+  # upstream's script may have found ServiceMonitor already present (ours) and skipped it, so
+  # removing exactly what this run added restores the cluster as it was.
+  oc delete crd "${ADDED_MONITORING_CRDS[@]}" --ignore-not-found --wait=true --timeout=2m >/dev/null &&
+    echo "Removed the monitoring.coreos.com CRDs this run installed"
+}
+
 # The Deployment path of set_rollouts_env: replaces the Rollouts entries of the manager
 # container's env with $1 and keeps every other entry, as the Subscription path does. A JSON
 # patch with a resourceVersion test, so a concurrent change to the Deployment fails the
@@ -228,6 +267,9 @@ drop_race_flag() {
 }
 
 cleanup() {
+  # Before the scope restore: that restarts the operator, which must not come up seeing a
+  # monitoring.coreos.com group this run added.
+  remove_added_monitoring_crds || true
   set_rollouts_scope cleanup || true
   oc delete rollouts -A --all 2>/dev/null || true
   oc delete rolloutmanager -A --all 2>/dev/null || true
