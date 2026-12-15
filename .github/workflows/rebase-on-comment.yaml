@@ -35,13 +35,29 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Rebase onto main
+      - name: Save PR config.yaml and commit message
+        run: |
+          cp config.yaml /tmp/pr-config.yaml
+          git log -1 --format="%B" > /tmp/commit-msg.txt
+
+      - name: Reset to main
         run: |
           git fetch origin main
-          git rebase origin/main
+          git reset --hard origin/main
 
-      - name: Push rebased branch
+      - name: Restore config.yaml
         run: |
+          cp /tmp/pr-config.yaml config.yaml
+
+      - name: Regenerate catalog templates
+        run: |
+          pip3 install --quiet ruamel.yaml
+          make catalog-template
+
+      - name: Commit and push
+        run: |
+          git add -A
+          git commit -F /tmp/commit-msg.txt
           git push --force-with-lease origin HEAD:${{ steps.pr.outputs.branch }}
 
       - name: Comment success
@@ -51,7 +67,7 @@ jobs:
         run: |
           gh pr comment "${{ github.event.issue.number }}" \
             --repo "${{ github.repository }}" \
-            --body "Rebased successfully onto \`main\`."
+            --body "Rebased onto \`main\` and regenerated catalog templates."
 
       - name: Comment failure
         if: failure()
@@ -60,4 +76,4 @@ jobs:
         run: |
           gh pr comment "${{ github.event.issue.number }}" \
             --repo "${{ github.repository }}" \
-            --body "Rebase onto \`main\` failed. Please resolve conflicts manually and force-push the branch."
+            --body "Rebase onto \`main\` failed. Please check the workflow run and fix manually."
