@@ -35,6 +35,10 @@
 #   PRINCIPAL_CONTEXT      context in it (default: its current context)
 #   AGENT_KUBECONFIG       kubeconfig of the agent cluster (default: PRINCIPAL_KUBECONFIG)
 #   AGENT_CONTEXT          context in it (default: its current context)
+#   AUTONOMOUS_KUBECONFIG  kubeconfig of the cluster for the autonomous agent (default:
+#                          AGENT_KUBECONFIG). Upstream's thorough suites assume the managed and
+#                          autonomous agents are on different clusters.
+#   AUTONOMOUS_CONTEXT     context in it (default: AGENT_CONTEXT)
 #   AGENT_SMOKE_CONFIRM    must equal "<principal API server>,<agent API server>"; the
 #                          script prints the value to use and refuses to run without it
 #   PRINCIPAL_SERVICE_TYPE LoadBalancer (default when the clusters differ) or ClusterIP
@@ -78,6 +82,8 @@ PRINCIPAL_KUBECONFIG="${PRINCIPAL_KUBECONFIG:-${KUBECONFIG:-$HOME/.kube/config}}
 AGENT_KUBECONFIG="${AGENT_KUBECONFIG:-$PRINCIPAL_KUBECONFIG}"
 PRINCIPAL_CONTEXT="${PRINCIPAL_CONTEXT:-}"
 AGENT_CONTEXT="${AGENT_CONTEXT:-}"
+AUTONOMOUS_KUBECONFIG="${AUTONOMOUS_KUBECONFIG:-$AGENT_KUBECONFIG}"
+AUTONOMOUS_CONTEXT="${AUTONOMOUS_CONTEXT:-$AGENT_CONTEXT}"
 NAME_PREFIX="${NAME_PREFIX:-agent-smoke}"
 APP_REPO="${APP_REPO:-https://github.com/argoproj/argocd-example-apps}"
 APP_PATH="${APP_PATH:-guestbook}"
@@ -122,6 +128,8 @@ RESOURCE_PROXY_SVC="${HUB}-agent-principal-resource-proxy"
 
 P() { kubectl --kubeconfig "$PRINCIPAL_KUBECONFIG" ${PRINCIPAL_CONTEXT:+--context "$PRINCIPAL_CONTEXT"} "$@"; }
 A() { kubectl --kubeconfig "$AGENT_KUBECONFIG" ${AGENT_CONTEXT:+--context "$AGENT_CONTEXT"} "$@"; }
+# The autonomous agent's cluster; the same as A unless AUTONOMOUS_KUBECONFIG/_CONTEXT say otherwise.
+U() { kubectl --kubeconfig "$AUTONOMOUS_KUBECONFIG" ${AUTONOMOUS_CONTEXT:+--context "$AUTONOMOUS_CONTEXT"} "$@"; }
 
 PASSED=() FAILED=()
 step() { echo; echo "=== $*"; }
@@ -131,8 +139,8 @@ die()  { echo "ERROR: $*" >&2; exit 2; }
 
 # deploy_ready <side> <deployment> <namespace>
 deploy_ready() { [[ "$($1 get deploy "$2" -n "$3" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" == 1 ]]; }
-# side_name P|A -> principal|agent
-side_name() { [[ $1 == P ]] && echo principal || echo agent; }
+# side_name P|A|U -> principal|agent|autonomous agent
+side_name() { case $1 in P) echo principal ;; A) echo agent ;; U) echo "autonomous agent" ;; esac; }
 # get/set per-side values without associative arrays (macOS ships bash 3.2)
 sv() { local n="$1_$2"; printf '%s' "${!n:-}"; }
 setsv() { printf -v "$1_$2" '%s' "$3"; }
@@ -154,27 +162,35 @@ done
 server_of() { kubectl --kubeconfig "$1" ${2:+--context "$2"} config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null; }
 P_SERVER=$(server_of "$PRINCIPAL_KUBECONFIG" "$PRINCIPAL_CONTEXT")
 A_SERVER=$(server_of "$AGENT_KUBECONFIG" "$AGENT_CONTEXT")
-[[ -n "$P_SERVER" && -n "$A_SERVER" ]] || die "could not read the API server of both clusters (check the kubeconfigs and contexts)"
-SAME_CLUSTER=false; [[ "$P_SERVER" == "$A_SERVER" ]] && SAME_CLUSTER=true
+U_SERVER=$(server_of "$AUTONOMOUS_KUBECONFIG" "$AUTONOMOUS_CONTEXT")
+[[ -n "$P_SERVER" && -n "$A_SERVER" && -n "$U_SERVER" ]] || die "could not read the API server of every cluster (check the kubeconfigs and contexts)"
+# Everything on one cluster: the agents can reach the principal through a ClusterIP.
+SAME_CLUSTER=false; [[ "$P_SERVER" == "$A_SERVER" && "$P_SERVER" == "$U_SERVER" ]] && SAME_CLUSTER=true
+# One representative side per distinct cluster, for per-cluster work (operator setting, checks).
+SIDES=(P); [[ "$A_SERVER" != "$P_SERVER" ]] && SIDES+=(A)
+[[ "$U_SERVER" != "$P_SERVER" && "$U_SERVER" != "$A_SERVER" ]] && SIDES+=(U)
+server_of_side() { case $1 in P) echo "$P_SERVER" ;; A) echo "$A_SERVER" ;; U) echo "$U_SERVER" ;; esac; }
+CONFIRM="${P_SERVER},${A_SERVER}"; [[ "$U_SERVER" != "$A_SERVER" ]] && CONFIRM+=",${U_SERVER}"
 PRINCIPAL_SERVICE_TYPE="${PRINCIPAL_SERVICE_TYPE:-$([[ $SAME_CLUSTER == true ]] && echo ClusterIP || echo LoadBalancer)}"
 
 echo "principal cluster: $P_SERVER"
 echo "agent cluster:     $A_SERVER$([[ $SAME_CLUSTER == true ]] && echo "  (same cluster)")"
+[[ "$U_SERVER" != "$A_SERVER" ]] && echo "autonomous agent:  $U_SERVER"
 echo "principal Service: $PRINCIPAL_SERVICE_TYPE"
-if [[ "${AGENT_SMOKE_CONFIRM:-}" != "${P_SERVER},${A_SERVER}" ]]; then
+if [[ "${AGENT_SMOKE_CONFIRM:-}" != "$CONFIRM" ]]; then
   echo
   echo "This creates and later deletes namespaces ${NAME_PREFIX}-* and Argo CD instances on those"
   echo "clusters, changes the GitOps operator's ARGOCD_CLUSTER_CONFIG_NAMESPACES while it runs,"
   [[ "$PRINCIPAL_SERVICE_TYPE" == LoadBalancer ]] && echo "and creates a cloud load balancer for the principal (billable while it exists)."
   echo "To go ahead, run again with:"
-  echo "  AGENT_SMOKE_CONFIRM='${P_SERVER},${A_SERVER}' $0"
+  echo "  AGENT_SMOKE_CONFIRM='${CONFIRM}' $0"
   exit 1
 fi
 if [[ $SAME_CLUSTER == false && "$PRINCIPAL_SERVICE_TYPE" == ClusterIP && -z "${PRINCIPAL_ADDRESS:-}" ]]; then
-  die "PRINCIPAL_SERVICE_TYPE=ClusterIP across two clusters needs PRINCIPAL_ADDRESS (agents cannot reach a ClusterIP)"
+  die "PRINCIPAL_SERVICE_TYPE=ClusterIP across clusters needs PRINCIPAL_ADDRESS (agents cannot reach a ClusterIP)"
 fi
 
-for side in P A; do
+for side in "${SIDES[@]}"; do
   $side auth can-i '*' '*' --all-namespaces >/dev/null 2>&1 || die "not cluster-admin on the $(side_name $side) cluster"
   $side get crd argocds.argoproj.io >/dev/null 2>&1 || die "no ArgoCD CRD on the $(side_name $side) cluster: is the GitOps operator installed?"
 done
@@ -189,7 +205,7 @@ find_operator_ns() {
   if [[ -n "${OPERATOR_NAMESPACE:-}" ]]; then echo "$OPERATOR_NAMESPACE"; return; fi
   $side get deploy -A -o jsonpath="{range .items[?(@.metadata.name=='${OPERATOR_DEPLOY}')]}{.metadata.namespace}{\"\n\"}{end}" 2>/dev/null | head -1
 }
-for side in P A; do
+for side in "${SIDES[@]}"; do
   ns=$(find_operator_ns $side)
   [[ -n "$ns" ]] || die "no ${OPERATOR_DEPLOY} found on the $(side_name $side) cluster"
   setsv OP_NS $side "$ns"
@@ -255,16 +271,18 @@ cleanup() {
   fi
   echo; echo "=== Cleanup"
   A delete argocd "$SPOKE" -n "$NS_MANAGED_AGENT" --ignore-not-found --wait=false >/dev/null 2>&1
-  A delete argocd "$SPOKE" -n "$NS_AUTONOMOUS_AGENT" --ignore-not-found --wait=false >/dev/null 2>&1
+  U delete argocd "$SPOKE" -n "$NS_AUTONOMOUS_AGENT" --ignore-not-found --wait=false >/dev/null 2>&1
   P delete argocd "$HUB" -n "$NS_PRINCIPAL" --ignore-not-found --wait=false >/dev/null 2>&1
   sleep 10
   A delete applications.argoproj.io --all -n "$NS_MANAGED_AGENT" --ignore-not-found --wait=false >/dev/null 2>&1
-  A delete applications.argoproj.io --all -n "$NS_AUTONOMOUS_AGENT" --ignore-not-found --wait=false >/dev/null 2>&1
+  U delete applications.argoproj.io --all -n "$NS_AUTONOMOUS_AGENT" --ignore-not-found --wait=false >/dev/null 2>&1
   P delete applications.argoproj.io --all -n "$AGENT_MANAGED" --ignore-not-found --wait=false >/dev/null 2>&1
   P delete applications.argoproj.io --all -n "$AGENT_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
-  A delete ns "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT" "$NS_APP_MANAGED" "$NS_APP_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
+  A delete ns "$NS_MANAGED_AGENT" "$NS_APP_MANAGED" --ignore-not-found --wait=false >/dev/null 2>&1
+  U delete ns "$NS_AUTONOMOUS_AGENT" "$NS_APP_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
   P delete ns "$NS_PRINCIPAL" "$AGENT_MANAGED" "$AGENT_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
-  A delete clusterrolebinding "${NS_MANAGED_AGENT}-admin" "${NS_AUTONOMOUS_AGENT}-admin" --ignore-not-found >/dev/null 2>&1
+  A delete clusterrolebinding "${NS_MANAGED_AGENT}-admin" --ignore-not-found >/dev/null 2>&1
+  U delete clusterrolebinding "${NS_AUTONOMOUS_AGENT}-admin" --ignore-not-found >/dev/null 2>&1
   P delete clusterrolebinding "${NS_PRINCIPAL}-server-exec" --ignore-not-found >/dev/null 2>&1
   P delete clusterrole "${NS_PRINCIPAL}-server-exec" --ignore-not-found >/dev/null 2>&1
   local side
@@ -283,22 +301,23 @@ step "Namespaces"
 for ns in "$NS_PRINCIPAL" "$AGENT_MANAGED" "$AGENT_AUTONOMOUS"; do
   P create ns "$ns" --dry-run=client -o yaml | P apply -f - >/dev/null
 done
-for ns in "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT"; do
-  A create ns "$ns" --dry-run=client -o yaml | A apply -f - >/dev/null
-done
+A create ns "$NS_MANAGED_AGENT" --dry-run=client -o yaml | A apply -f - >/dev/null
+U create ns "$NS_AUTONOMOUS_AGENT" --dry-run=client -o yaml | U apply -f - >/dev/null
 if [[ "$MODE" == smoke ]]; then
-  for ns in "$NS_APP_MANAGED" "$NS_APP_AUTONOMOUS"; do
-    A create ns "$ns" --dry-run=client -o yaml | A apply -f - >/dev/null
-    A label ns "$ns" argocd.argoproj.io/managed-by-cluster-argocd="$SPOKE" --overwrite >/dev/null
+  for pair in "A $NS_APP_MANAGED" "U $NS_APP_AUTONOMOUS"; do
+    side=${pair%% *}; ns=${pair#* }
+    $side create ns "$ns" --dry-run=client -o yaml | $side apply -f - >/dev/null
+    $side label ns "$ns" argocd.argoproj.io/managed-by-cluster-argocd="$SPOKE" --overwrite >/dev/null
   done
 fi
 # As in 1-053: the gitops-operator narrows the application controller's cluster role, so
 # the agents' controllers get admin to deploy the app. Thorough mode gives cluster-admin, as
 # upstream's dev environment does: its suites create namespaces and cluster-scoped objects.
 AGENT_CONTROLLER_ROLE="admin"; [[ "$MODE" == thorough ]] && AGENT_CONTROLLER_ROLE="cluster-admin"
-for ns in "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT"; do
-  A create clusterrolebinding "${ns}-admin" --clusterrole="$AGENT_CONTROLLER_ROLE" \
-    --serviceaccount="${ns}:${SPOKE}-argocd-application-controller" --dry-run=client -o yaml | A apply -f - >/dev/null
+for pair in "A $NS_MANAGED_AGENT" "U $NS_AUTONOMOUS_AGENT"; do
+  side=${pair%% *}; ns=${pair#* }
+  $side create clusterrolebinding "${ns}-admin" --clusterrole="$AGENT_CONTROLLER_ROLE" \
+    --serviceaccount="${ns}:${SPOKE}-argocd-application-controller" --dry-run=client -o yaml | $side apply -f - >/dev/null
 done
 if [[ "$MODE" == thorough ]]; then
   # Upstream's control plane lets argocd-server exec into pods (terminal suite).
@@ -310,15 +329,15 @@ fi
 echo "principal: $NS_PRINCIPAL, $AGENT_MANAGED, $AGENT_AUTONOMOUS; agents: $NS_MANAGED_AGENT, $NS_AUTONOMOUS_AGENT$([[ $MODE == smoke ]] && echo ", $NS_APP_MANAGED, $NS_APP_AUTONOMOUS")"
 
 step "Operator: allow cluster-scoped instances in the test namespaces"
-if [[ $SAME_CLUSTER == true ]]; then
-  orig=$(sv ORIG_CCN P); want=$(join_ns ${orig//,/ } "$NS_PRINCIPAL" "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT")
-  set_ccn P "$want" && CHANGED_CCN+=(P) && wait_operator P "$want" || die "operator did not pick up ARGOCD_CLUSTER_CONFIG_NAMESPACES"
-else
-  orig=$(sv ORIG_CCN P); want=$(join_ns ${orig//,/ } "$NS_PRINCIPAL")
-  set_ccn P "$want" && CHANGED_CCN+=(P) && wait_operator P "$want" || die "principal operator did not pick up ARGOCD_CLUSTER_CONFIG_NAMESPACES"
-  orig=$(sv ORIG_CCN A); want=$(join_ns ${orig//,/ } "$NS_MANAGED_AGENT" "$NS_AUTONOMOUS_AGENT")
-  set_ccn A "$want" && CHANGED_CCN+=(A) && wait_operator A "$want" || die "agent operator did not pick up ARGOCD_CLUSTER_CONFIG_NAMESPACES"
-fi
+for side in "${SIDES[@]}"; do
+  srv=$(server_of_side "$side"); hosted=()
+  [[ "$P_SERVER" == "$srv" ]] && hosted+=("$NS_PRINCIPAL")
+  [[ "$A_SERVER" == "$srv" ]] && hosted+=("$NS_MANAGED_AGENT")
+  [[ "$U_SERVER" == "$srv" ]] && hosted+=("$NS_AUTONOMOUS_AGENT")
+  orig=$(sv ORIG_CCN "$side"); want=$(join_ns ${orig//,/ } "${hosted[@]}")
+  set_ccn "$side" "$want" && CHANGED_CCN+=("$side") && wait_operator "$side" "$want" \
+    || die "operator on the $(side_name "$side") cluster did not pick up ARGOCD_CLUSTER_CONFIG_NAMESPACES"
+done
 echo "done"
 
 # -------------------------------------------------------------- principal -------
@@ -448,12 +467,12 @@ wait_for "principal startup logs" logs_have P "$PRINCIPAL_DEPLOY" "$NS_PRINCIPAL
   || fail "principal startup log lines missing"
 
 # ----------------------------------------------------------------- agents -------
-deploy_agent() { # mode agentname ns certprefix
-  local mode=$1 agent=$2 ns=$3 cert=$4
+deploy_agent() { # side mode agentname ns certprefix
+  local side=$1 mode=$2 agent=$3 ns=$4 cert=$5
   step "Agent '$agent' ($mode) in $ns"
-  tls_secret A "$ns" argocd-agent-client-tls "$cert.crt" "$cert.key"
-  A create secret generic argocd-agent-ca -n "$ns" --from-file=tls.crt=ca.crt --from-file=ca.crt=ca.crt \
-    --dry-run=client -o yaml | A apply -f - >/dev/null
+  tls_secret "$side" "$ns" argocd-agent-client-tls "$cert.crt" "$cert.key"
+  $side create secret generic argocd-agent-ca -n "$ns" --from-file=tls.crt=ca.crt --from-file=ca.crt=ca.crt \
+    --dry-run=client -o yaml | $side apply -f - >/dev/null
   # Cluster registration on the principal: how it maps the agent to a cluster for Argo CD.
   local config
   b64() { base64 < "$1" | tr -d '\n'; }
@@ -465,7 +484,7 @@ deploy_agent() { # mode agentname ns certprefix
     --from-file=config=<(printf '%s' "$config") --dry-run=client -o yaml \
     | P label --local -f - argocd.argoproj.io/secret-type=cluster argocd-agent.argoproj-labs.io/agent-name="$agent" -o yaml \
     | P apply -f - >/dev/null
-  cat <<EOF | A apply -f - >/dev/null
+  cat <<EOF | $side apply -f - >/dev/null
 apiVersion: argoproj.io/v1beta1
 kind: ArgoCD
 metadata:
@@ -493,21 +512,21 @@ spec:
         rootCASecretName: argocd-agent-ca
         insecure: false
 EOF
-  if wait_for "deployment/$AGENT_DEPLOY ready in $ns" deploy_ready A "$AGENT_DEPLOY" "$ns"; then
+  if wait_for "deployment/$AGENT_DEPLOY ready in $ns" deploy_ready "$side" "$AGENT_DEPLOY" "$ns"; then
     pass "$mode agent deployment ready"
   else
-    fail "$mode agent deployment not ready"; A get pods -n "$ns" -o wide; A logs deploy/"$AGENT_DEPLOY" -n "$ns" --tail=40 2>&1
+    fail "$mode agent deployment not ready"; $side get pods -n "$ns" -o wide; $side logs deploy/"$AGENT_DEPLOY" -n "$ns" --tail=40 2>&1
     return 1
   fi
-  if wait_for "$mode agent connected" logs_have A "$AGENT_DEPLOY" "$ns" "Authentication successful" "Connected to argocd-agent"; then
+  if wait_for "$mode agent connected" logs_have "$side" "$AGENT_DEPLOY" "$ns" "Authentication successful" "Connected to argocd-agent"; then
     pass "$mode agent authenticated and connected to the principal"
   else
-    fail "$mode agent did not connect"; A logs deploy/"$AGENT_DEPLOY" -n "$ns" --tail=40 2>&1 | grep -i -E 'error|fail|refused|tls|x509' | tail -10
+    fail "$mode agent did not connect"; $side logs deploy/"$AGENT_DEPLOY" -n "$ns" --tail=40 2>&1 | grep -i -E 'error|fail|refused|tls|x509' | tail -10
     return 1
   fi
 }
-deploy_agent managed "$AGENT_MANAGED" "$NS_MANAGED_AGENT" managed || exit 1
-deploy_agent autonomous "$AGENT_AUTONOMOUS" "$NS_AUTONOMOUS_AGENT" autonomous || exit 1
+deploy_agent A managed "$AGENT_MANAGED" "$NS_MANAGED_AGENT" managed || exit 1
+deploy_agent U autonomous "$AGENT_AUTONOMOUS" "$NS_AUTONOMOUS_AGENT" autonomous || exit 1
 
 step "Principal sees both agents"
 for agent in "$AGENT_MANAGED" "$AGENT_AUTONOMOUS"; do
@@ -569,11 +588,11 @@ smoke_apps() {
     && pass "managed: guestbook running on the agent cluster" || fail "managed: guestbook not running on the agent cluster"
 
   step "Autonomous mode: Application created on the agent, reported to the principal"
-  project_manifest "$NS_AUTONOMOUS_AGENT" "[{namespace: ${NS_APP_AUTONOMOUS}, server: '*'}]" "[]" | A apply -f - >/dev/null
-  app_manifest guestbook-autonomous "$NS_AUTONOMOUS_AGENT" "{server: 'https://kubernetes.default.svc', namespace: ${NS_APP_AUTONOMOUS}}" | A apply -f - >/dev/null
-  wait_for "guestbook-autonomous Synced/Healthy on the agent" app_is A guestbook-autonomous "$NS_AUTONOMOUS_AGENT" \
+  project_manifest "$NS_AUTONOMOUS_AGENT" "[{namespace: ${NS_APP_AUTONOMOUS}, server: '*'}]" "[]" | U apply -f - >/dev/null
+  app_manifest guestbook-autonomous "$NS_AUTONOMOUS_AGENT" "{server: 'https://kubernetes.default.svc', namespace: ${NS_APP_AUTONOMOUS}}" | U apply -f - >/dev/null
+  wait_for "guestbook-autonomous Synced/Healthy on the agent" app_is U guestbook-autonomous "$NS_AUTONOMOUS_AGENT" \
     && pass "autonomous: Application Synced/Healthy on the agent" \
-    || fail "autonomous: Application on the agent is '$(app_status A guestbook-autonomous "$NS_AUTONOMOUS_AGENT")'"
+    || fail "autonomous: Application on the agent is '$(app_status U guestbook-autonomous "$NS_AUTONOMOUS_AGENT")'"
   wait_for "guestbook-autonomous Synced/Healthy on the principal" app_is P guestbook-autonomous "$AGENT_AUTONOMOUS" \
     && pass "autonomous: Application visible and Synced/Healthy on the principal" \
     || fail "autonomous: Application on the principal is '$(app_status P guestbook-autonomous "$AGENT_AUTONOMOUS")'"
@@ -582,11 +601,11 @@ smoke_apps() {
 # ------------------------------------------------------------- thorough -------
 # KARGS: kubectl flags for one side, so background processes are kubectl itself (killable).
 kube_args() {
-  if [[ $1 == P ]]; then
-    KARGS=(--kubeconfig "$PRINCIPAL_KUBECONFIG"); [[ -n "$PRINCIPAL_CONTEXT" ]] && KARGS+=(--context "$PRINCIPAL_CONTEXT")
-  else
-    KARGS=(--kubeconfig "$AGENT_KUBECONFIG"); [[ -n "$AGENT_CONTEXT" ]] && KARGS+=(--context "$AGENT_CONTEXT")
-  fi
+  case $1 in
+    P) KARGS=(--kubeconfig "$PRINCIPAL_KUBECONFIG"); [[ -n "$PRINCIPAL_CONTEXT" ]] && KARGS+=(--context "$PRINCIPAL_CONTEXT") ;;
+    A) KARGS=(--kubeconfig "$AGENT_KUBECONFIG"); [[ -n "$AGENT_CONTEXT" ]] && KARGS+=(--context "$AGENT_CONTEXT") ;;
+    U) KARGS=(--kubeconfig "$AUTONOMOUS_KUBECONFIG"); [[ -n "$AUTONOMOUS_CONTEXT" ]] && KARGS+=(--context "$AUTONOMOUS_CONTEXT") ;;
+  esac
 }
 local_port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 # port_forward <side> <ns> <svc> <local port> <remote port>: kept up for the whole run.
@@ -645,7 +664,7 @@ thorough_run() {
 
   step "Thorough: what upstream's dev environment sets up"
   local side ns
-  for pair in "P $NS_PRINCIPAL" "A $NS_MANAGED_AGENT" "A $NS_AUTONOMOUS_AGENT"; do
+  for pair in "P $NS_PRINCIPAL" "A $NS_MANAGED_AGENT" "U $NS_AUTONOMOUS_AGENT"; do
     side=${pair%% *}; ns=${pair#* }
     # Argo CD's API server creates the default AppProject. The principal runs one; the managed
     # agent receives it from the principal. The autonomous agent has neither (its ArgoCD runs
@@ -680,7 +699,7 @@ EOF
   port_forward P "$NS_PRINCIPAL" "${HUB}-redis" 16379 6379 || die "principal Redis port-forward"
   port_forward A "$NS_MANAGED_AGENT" "${SPOKE}-redis" 26379 6379 || die "managed agent Redis port-forward"
   context_as P vcluster-control-plane "$WORK/kc-cp.json" && context_as A vcluster-agent-managed "$WORK/kc-am.json" \
-    && context_as A vcluster-agent-autonomous "$WORK/kc-aa.json" || die "could not build the fixture kubeconfig"
+    && context_as U vcluster-agent-autonomous "$WORK/kc-aa.json" || die "could not build the fixture kubeconfig"
   KUBECONFIG="$WORK/kc-cp.json:$WORK/kc-am.json:$WORK/kc-aa.json" kubectl config view --raw --flatten > "$WORK/e2e-kubeconfig" \
     || die "could not merge the fixture kubeconfig"
   chmod 600 "$WORK/e2e-kubeconfig"
