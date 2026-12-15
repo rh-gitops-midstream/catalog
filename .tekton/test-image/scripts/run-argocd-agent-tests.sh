@@ -90,8 +90,10 @@ AGENT_E2E_REF="${AGENT_E2E_REF:-v0.11.1}"
 AGENT_E2E_TIMEOUT="${AGENT_E2E_TIMEOUT:-90m}"
 RESULTS_DIR="${RESULTS_DIR:-/tmp/argocd-agent-e2e-results}"
 # Upstream suites that work against operator-managed components (see "Thorough mode").
+# Not TestGPGKeyTestSuite: it assumes argocd-gpg-keys-cm belongs to the test, while the
+# operator owns that ConfigMap on every instance and recreates it as soon as it is deleted.
 AGENT_E2E_TESTS="${AGENT_E2E_TESTS:-TestBasicTestSuite TestApplicationSuite TestAppProjectTestSuite \
-TestSyncTestSuite TestDeleteTestSuite TestRepositoryTestSuite TestRepoCredsTestSuite TestGPGKeyTestSuite \
+TestSyncTestSuite TestDeleteTestSuite TestRepositoryTestSuite TestRepoCredsTestSuite \
 TestSkipSyncTestSuite TestResourceTrackingTestSuite TestRecreateActionTestSuite TestLogsStreamingTestSuite \
 TestRedisProxyTestSuite TestResourceProxyTestSuite TestTerminalStreamingTestSuite TestAdoptionTestSuite \
 TestBlocklistTestSuite TestCacheTestSuite TestClusterTestSuite TestHTTP1DowngradeTestSuite}"
@@ -625,8 +627,16 @@ patch_fixture() {
   awk '{print} /^func GetArgoCDServerEndpoint\(k8sClient KubeClient\) \(string, error\) \{$/ {
        print "\tif v := os.Getenv(\"E2E_ARGOCD_SERVER_ENDPOINT\"); v != \"\" {\n\t\treturn v, nil\n\t}"}' "$f/argoclient.go" > "$f/argoclient.go.new" \
     && mv "$f/argoclient.go.new" "$f/argoclient.go"
+  # CleanUp (run before and after every test) deletes argocd-gpg-keys-cm on all three
+  # instances and waits until it is gone. Our operator owns that ConfigMap and recreates it
+  # at once, so every test failed in setup after ~6 minutes (first real run, 12-15). Skip
+  # those three deletes when E2E_OPERATOR_MANAGED_GPG_CM is set.
+  awk '/^\t\/\/ Delete GPG keys ConfigMap from the principal$/ { print "\tif os.Getenv(\"E2E_OPERATOR_MANAGED_GPG_CM\") == \"\" {"; inblk=1 }
+       inblk && /^\t\/\/ Remove known finalizer-containing resources from guestbook ns/ { print "\t}"; inblk=0 }
+       {print}' "$f/fixture.go" > "$f/fixture.go.new" && mv "$f/fixture.go.new" "$f/fixture.go"
   [[ $(grep -c 'E2E_MANAGED_REDIS_ADDR\|E2E_PRINCIPAL_REDIS_ADDR' "$f/cluster.go") == 2 &&
-     $(grep -c 'E2E_ARGOCD_SERVER_ENDPOINT' "$f/argoclient.go") == 1 ]]
+     $(grep -c 'E2E_ARGOCD_SERVER_ENDPOINT' "$f/argoclient.go") == 1 &&
+     $(grep -c 'E2E_OPERATOR_MANAGED_GPG_CM' "$f/fixture.go") == 1 ]]
 }
 
 thorough_run() {
@@ -685,7 +695,7 @@ EOF
   local regex rc
   regex="^($(printf '%s\n' $AGENT_E2E_TESTS | paste -sd'|' -))\$"
   echo "go test -run '$regex' (log: $RESULTS_DIR/go-test.log)"
-  ( cd "$WORK/argocd-agent" && KUBECONFIG="$WORK/e2e-kubeconfig" ARGOCD_AGENT_IN_CLUSTER=true GOTOOLCHAIN=auto \
+  ( cd "$WORK/argocd-agent" && KUBECONFIG="$WORK/e2e-kubeconfig" ARGOCD_AGENT_IN_CLUSTER=true GOTOOLCHAIN=auto E2E_OPERATOR_MANAGED_GPG_CM=true \
       E2E_ARGOCD_SERVER_ENDPOINT=127.0.0.1:18443 E2E_PRINCIPAL_REDIS_ADDR=127.0.0.1:16379 E2E_MANAGED_REDIS_ADDR=127.0.0.1:26379 \
       go test -count=1 -v -timeout "$AGENT_E2E_TIMEOUT" -run "$regex" ./test/e2e/ ) 2>&1 | tee "$RESULTS_DIR/go-test.log"
   rc=${PIPESTATUS[0]}
