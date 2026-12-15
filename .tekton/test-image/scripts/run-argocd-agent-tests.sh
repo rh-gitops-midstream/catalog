@@ -637,7 +637,15 @@ thorough_run() {
   local side ns
   for pair in "P $NS_PRINCIPAL" "A $NS_MANAGED_AGENT" "A $NS_AUTONOMOUS_AGENT"; do
     side=${pair%% *}; ns=${pair#* }
-    wait_for "AppProject default in $ns" $side get appproject default -n "$ns" || die "no default AppProject in $ns"
+    # Argo CD's API server creates the default AppProject. The principal runs one; the managed
+    # agent receives it from the principal. The autonomous agent has neither (its ArgoCD runs
+    # with server disabled, and projects originate on the agent in autonomous mode), so there
+    # it never appears: create it. Waiting first avoids racing the server where it does exist.
+    if [[ "$ns" == "$NS_AUTONOMOUS_AGENT" ]]; then
+      echo "creating the default AppProject in $ns (autonomous agent: no API server creates it)"
+    else
+      wait_for "AppProject default in $ns" $side get appproject default -n "$ns" || die "no default AppProject in $ns"
+    fi
     cat <<EOF | $side apply -f - >/dev/null
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
