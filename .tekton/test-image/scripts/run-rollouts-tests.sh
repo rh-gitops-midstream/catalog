@@ -318,6 +318,30 @@ fi
 
 drop_race_flag hack/run-rollouts-manager-e2e-tests.sh
 
+# The image-pull-secret propagation specs need to be alone in the operator namespace. They
+# create a labelled pull Secret there, and the controller propagates only when exactly one
+# Secret carries operator.argoproj.io/propagate-image-pull-secret=true ("multiple secrets
+# have the image pull secret propagation label ... only one is supported"). The Helm chart
+# installs its own labelled redhat-registry-pull-secret, so on xKS the spec's RolloutManager
+# never got a phase: all 6 specs failed in both phases on GKE and EKS
+# (xks-*-rollouts-5whll/8wpsb, 2026-12-15). Unlabelling the chart's Secret is no way out on
+# xKS: the nodes have no global pull secret, so the Rollouts controller would then get the
+# specs' fake credential and fail to pull. Same conflict, and same answer, as gitops-operator
+# 1-135 (excluded on xKS via its Label("xks")). The behaviour itself was checked by hand on
+# GKE/EKS (GITOPS-11440). OLM installs on OpenShift have no such Secret and run the specs.
+PROPAGATE_LABEL=operator.argoproj.io/propagate-image-pull-secret
+preexisting_pull_secrets=$(oc get secrets -n "$OPERATOR_NAMESPACE" -l "${PROPAGATE_LABEL}=true" \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{end}' 2>/dev/null || true)
+if [[ -n "${preexisting_pull_secrets// /}" ]]; then
+  echo "::warning::skipping argo-rollouts-manager's image pull secret propagation specs: ${OPERATOR_NAMESPACE} already has a labelled pull secret (${preexisting_pull_secrets% }) and the controller supports only one"
+  # go test's -args hands the rest to the test binary, i.e. Ginkgo.
+  sed -i -E 's#(go test .* \./tests/e2e/(namespace|cluster)-scoped)$#\1 -args -ginkgo.skip="image pull secret is labeled for propagation"#' \
+    hack/run-rollouts-manager-e2e-tests.sh
+  if [[ $(grep -c -- '-ginkgo.skip="image pull secret is labeled for propagation"' hack/run-rollouts-manager-e2e-tests.sh) -ne 2 ]]; then
+    echo "::warning::could not add the propagation skip to upstream's go test lines; those specs will fail"
+  fi
+fi
+
 # Outside ROLLOUTS_TMP_DIR, which is emptied above, and at a fixed path: go_cache_push
 # stores the directories by absolute path, so under a mktemp -d a restore never reached
 # the directories the next run compiled with.
