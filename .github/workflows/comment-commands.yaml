@@ -1,0 +1,188 @@
+name: PR Comment Commands
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  rebase:
+    name: Rebase PR onto main
+    runs-on: ubuntu-26.04
+    if: github.event.issue.pull_request != null && github.event.comment.body == '/rebase'
+    steps:
+      - name: Get PR branch
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.issue.number }}" \
+            --jq '.head.ref')
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Save PR config.yaml and commit message
+        run: |
+          git fetch origin main
+          # Find the common ancestor so we know exactly what this PR added
+          MERGE_BASE=$(git merge-base origin/main HEAD)
+          git show "$MERGE_BASE:config.yaml" > /tmp/base-config.yaml
+          cp config.yaml /tmp/pr-config.yaml
+          git log -1 --format="%B" > /tmp/commit-msg.txt
+
+      - name: Reset to main
+        run: |
+          git reset --hard origin/main
+
+      - name: Apply PR config.yaml changes onto main
+        run: |
+          # 3-way merge: apply only what this PR added (vs branch point) on top of current main
+          git merge-file config.yaml /tmp/base-config.yaml /tmp/pr-config.yaml
+          if [ $? -ne 0 ]; then
+            echo "Conflict applying config.yaml changes onto main."
+            exit 1
+          fi
+
+      - name: Regenerate catalog templates
+        run: |
+          pip3 install --quiet ruamel.yaml
+          make catalog-template
+
+      - name: Commit and push
+        run: |
+          git add -A
+          git commit -F /tmp/commit-msg.txt
+          git push --force-with-lease origin HEAD:${{ steps.pr.outputs.branch }}
+
+      - name: Comment success
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "Rebased onto \`main\` and regenerated catalog templates."
+
+      - name: Comment failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "Rebase onto \`main\` failed. Please check the workflow run and fix manually."
+
+  merge-configs:
+    name: Merge config.yaml from other PRs
+    runs-on: ubuntu-26.04
+    if: github.event.issue.pull_request != null && startsWith(github.event.comment.body, '/merge ')
+    steps:
+      - name: Get PR branch
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.issue.number }}" \
+            --jq '.head.ref')
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge config.yaml from referenced PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT: ${{ github.event.comment.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Parse PR numbers from the comment (e.g. /merge #473 #474)
+          PR_NUMBERS=$(echo "$COMMENT" | grep -oE '#[0-9]+' | tr -d '#')
+          if [ -z "$PR_NUMBERS" ]; then
+            echo "No PR numbers found in comment body."
+            exit 1
+          fi
+
+          git fetch origin main
+
+          # Start the accumulator from current main, then apply this PR's own changes first
+          git show origin/main:config.yaml > /tmp/merged-config.yaml
+          CURRENT_BASE=$(git merge-base origin/main HEAD)
+          git show "$CURRENT_BASE:config.yaml" > /tmp/base-current.yaml
+          git merge-file /tmp/merged-config.yaml /tmp/base-current.yaml config.yaml
+          if [ $? -ne 0 ]; then
+            echo "Conflict applying current PR's config.yaml changes."
+            exit 1
+          fi
+
+          PR_LIST=""
+          for PR_NUM in $PR_NUMBERS; do
+            PR_LIST="$PR_LIST #$PR_NUM"
+            echo "Fetching config.yaml from PR #$PR_NUM..."
+            PR_BRANCH=$(gh api "repos/$REPO/pulls/$PR_NUM" --jq '.head.ref')
+            git fetch origin "$PR_BRANCH"
+
+            # Use each PR's own merge-base so we apply only what that PR added
+            PR_BASE=$(git merge-base origin/main "origin/$PR_BRANCH")
+            git show "$PR_BASE:config.yaml" > "/tmp/base-${PR_NUM}.yaml"
+            git show "origin/$PR_BRANCH:config.yaml" > "/tmp/pr-${PR_NUM}-config.yaml"
+
+            git merge-file /tmp/merged-config.yaml "/tmp/base-${PR_NUM}.yaml" "/tmp/pr-${PR_NUM}-config.yaml"
+            if [ $? -ne 0 ]; then
+              echo "Conflict merging config.yaml from PR #$PR_NUM."
+              exit 1
+            fi
+          done
+
+          PR_LIST="${PR_LIST# }"  # trim leading space
+
+          # Reset to main, apply the fully merged config.yaml, regenerate templates
+          git reset --hard origin/main
+          cp /tmp/merged-config.yaml config.yaml
+
+          pip3 install --quiet ruamel.yaml
+          make catalog-template
+
+          git add -A
+          git commit -m "merge: combine config.yaml from $PR_LIST into #${{ github.event.issue.number }}"
+          git push --force-with-lease origin "HEAD:${{ steps.pr.outputs.branch }}"
+
+      - name: Comment success
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "Merged config.yaml changes and regenerated catalog templates."
+
+      - name: Comment failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "Merge failed. Please check the workflow run."
