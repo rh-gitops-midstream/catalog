@@ -43,7 +43,7 @@ jobs:
             ')
 
             KONFLUX=$(jq '[.[] | select(
-              .name | test("^catalog-[0-9]+-[0-9]+-on-pull-request$")
+              .name | test("catalog-[0-9]+-[0-9]+-on-pull-request$")
             )]' <<< "$ALL_RUNS")
 
             TOTAL=$(jq 'length' <<< "$KONFLUX")
