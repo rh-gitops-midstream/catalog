@@ -67,6 +67,8 @@
 #   AGENT_E2E_REF          argocd-agent tag/commit matching the agent the build ships
 #                          (default v0.11.1, GitOps 1.23)
 #   AGENT_E2E_TESTS        space-separated test functions to run (default: the curated list)
+#   AGENT_E2E_SKIP         go test -skip pattern (default: the tests that edit argocd-cm; set
+#                          to empty to run them anyway)
 #   AGENT_E2E_TIMEOUT      go test -timeout (default 90m)
 #   RESULTS_DIR            where the go test log is kept (default /tmp/argocd-agent-e2e-results)
 #   Needs also: git, go (GOTOOLCHAIN=auto fetches the version upstream needs).
@@ -103,6 +105,15 @@ TestSyncTestSuite TestDeleteTestSuite TestRepositoryTestSuite TestRepoCredsTestS
 TestSkipSyncTestSuite TestResourceTrackingTestSuite TestRecreateActionTestSuite TestLogsStreamingTestSuite \
 TestRedisProxyTestSuite TestResourceProxyTestSuite TestTerminalStreamingTestSuite TestAdoptionTestSuite \
 TestBlocklistTestSuite TestCacheTestSuite TestClusterTestSuite TestHTTP1DowngradeTestSuite}"
+# Individual tests (go test -skip) that change Argo CD settings by editing argocd-cm directly:
+# the operator owns argocd-cm and reverts such edits within seconds (checked 12-16 on a Helm
+# install), so they can only pass against a plain Argo CD. With the operator these settings go
+# through the ArgoCD CR (spec.resourceTrackingMethod, resource action customizations).
+#   Test_ResourceTracking_Label, Test_ResourceTracking_AnnotationAndLabel: set
+#     application.resourceTrackingMethod on the managed agent
+#   Test_ResourceProxy_ResourceActions: adds resource.customizations.actions.apps_Deployment
+#     on the principal
+AGENT_E2E_SKIP="${AGENT_E2E_SKIP-/(Test_ResourceTracking_Label|Test_ResourceTracking_AnnotationAndLabel|Test_ResourceProxy_ResourceActions)\$}"
 
 if [[ "$MODE" == thorough ]]; then
   # The names upstream's e2e fixture hardcodes (test/e2e/fixture).
@@ -720,10 +731,10 @@ EOF
   mkdir -p "$RESULTS_DIR"
   local regex rc
   regex="^($(printf '%s\n' $AGENT_E2E_TESTS | paste -sd'|' -))\$"
-  echo "go test -run '$regex' (log: $RESULTS_DIR/go-test.log)"
+  echo "go test -run '$regex'${AGENT_E2E_SKIP:+ -skip '$AGENT_E2E_SKIP'} (log: $RESULTS_DIR/go-test.log)"
   ( cd "$WORK/argocd-agent" && KUBECONFIG="$WORK/e2e-kubeconfig" ARGOCD_AGENT_IN_CLUSTER=true GOTOOLCHAIN=auto E2E_OPERATOR_MANAGED_GPG_CM=true \
       E2E_ARGOCD_SERVER_ENDPOINT=127.0.0.1:18443 E2E_PRINCIPAL_REDIS_ADDR=127.0.0.1:16379 E2E_MANAGED_REDIS_ADDR=127.0.0.1:26379 \
-      go test -count=1 -v -timeout "$AGENT_E2E_TIMEOUT" -run "$regex" ./test/e2e/ ) 2>&1 | tee "$RESULTS_DIR/go-test.log"
+      go test -count=1 -v -timeout "$AGENT_E2E_TIMEOUT" -run "$regex" ${AGENT_E2E_SKIP:+-skip "$AGENT_E2E_SKIP"} ./test/e2e/ ) 2>&1 | tee "$RESULTS_DIR/go-test.log"
   rc=${PIPESTATUS[0]}
   local npass nfail nskip
   npass=$(grep -c -E '^ +--- PASS:' "$RESULTS_DIR/go-test.log"); nfail=$(grep -c -E '^ +--- FAIL:' "$RESULTS_DIR/go-test.log")
