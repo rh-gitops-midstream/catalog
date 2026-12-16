@@ -281,8 +281,8 @@ cleanup() {
   A delete ns "$NS_MANAGED_AGENT" "$NS_APP_MANAGED" --ignore-not-found --wait=false >/dev/null 2>&1
   U delete ns "$NS_AUTONOMOUS_AGENT" "$NS_APP_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
   P delete ns "$NS_PRINCIPAL" "$AGENT_MANAGED" "$AGENT_AUTONOMOUS" --ignore-not-found --wait=false >/dev/null 2>&1
-  A delete clusterrolebinding "${NS_MANAGED_AGENT}-admin" --ignore-not-found >/dev/null 2>&1
-  U delete clusterrolebinding "${NS_AUTONOMOUS_AGENT}-admin" --ignore-not-found >/dev/null 2>&1
+  A delete clusterrolebinding "${NS_MANAGED_AGENT}-admin" "${NS_MANAGED_AGENT}-agent-admin" --ignore-not-found >/dev/null 2>&1
+  U delete clusterrolebinding "${NS_AUTONOMOUS_AGENT}-admin" "${NS_AUTONOMOUS_AGENT}-agent-admin" --ignore-not-found >/dev/null 2>&1
   P delete clusterrolebinding "${NS_PRINCIPAL}-server-exec" --ignore-not-found >/dev/null 2>&1
   P delete clusterrole "${NS_PRINCIPAL}-server-exec" --ignore-not-found >/dev/null 2>&1
   local side
@@ -314,10 +314,17 @@ fi
 # the agents' controllers get admin to deploy the app. Thorough mode gives cluster-admin, as
 # upstream's dev environment does: its suites create namespaces and cluster-scoped objects.
 AGENT_CONTROLLER_ROLE="admin"; [[ "$MODE" == thorough ]] && AGENT_CONTROLLER_ROLE="cluster-admin"
+# The agent itself reads live resources for the principal's resource proxy (resource view,
+# actions, logs, terminal in the principal's UI); the operator does not grant it that, and
+# gitops-operator's own 1-059 binds the agent's ServiceAccount to admin for the same reason.
+# Without it every resource-proxy request is refused on the agent ("argocd-agent-agent cannot
+# get deployments ..."), which failed upstream's ResourceProxy, Logs and Terminal suites (12-16).
 for pair in "A $NS_MANAGED_AGENT" "U $NS_AUTONOMOUS_AGENT"; do
   side=${pair%% *}; ns=${pair#* }
   $side create clusterrolebinding "${ns}-admin" --clusterrole="$AGENT_CONTROLLER_ROLE" \
     --serviceaccount="${ns}:${SPOKE}-argocd-application-controller" --dry-run=client -o yaml | $side apply -f - >/dev/null
+  $side create clusterrolebinding "${ns}-agent-admin" --clusterrole="$AGENT_CONTROLLER_ROLE" \
+    --serviceaccount="${ns}:${SPOKE}-agent-agent" --dry-run=client -o yaml | $side apply -f - >/dev/null
 done
 if [[ "$MODE" == thorough ]]; then
   # Upstream's control plane lets argocd-server exec into pods (terminal suite).
