@@ -61,7 +61,7 @@ channels:
         bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:adb5c8f12f7de57f4a37e78ba89090616158b083b229400550d8d160039f62bd
       - name: openshift-gitops-operator.v1.20.14
         replaces: openshift-gitops-operator.v1.20.13
-        skipRange: '>=1.20.0 <1.20.14'
+        skipRange: '>=1.0.0 <1.20.14'
         bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:b0e3fe93bae376e1f133dfb13e8a29e828a6d34404f3c97d4b0fb3d6681f7382
   - name: gitops-1.21
     supportedOCP: [v4.14, v4.15, v4.16, v4.17, v4.18, v4.19, v4.20, v4.21, v4.22, v5.0]
@@ -112,7 +112,7 @@ channels:
         bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:caa974630b323e420b2a0532cd0b265fd36d2f53d5c83f0c6a60b3cd7153ffee
       - name: openshift-gitops-operator.v1.21.11
         replaces: openshift-gitops-operator.v1.21.10
-        skipRange: '>=1.21.0 <1.21.11'
+        skipRange: '>=1.0.0 <1.21.11'
         bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:313e595dbf2ac7c057d4cde9716895a7051213c27906e36b95ec024ea29dbde2
   - name: gitops-1.22
     supportedOCP: [v4.14, v4.15, v4.16, v4.17, v4.18, v4.19, v4.20, v4.21, v4.22, v5.0]
@@ -147,7 +147,7 @@ channels:
         bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:eb62e24d678112d7897ffc13736fe6d7d506a937d42be198d42500322088a0f8
       - name: openshift-gitops-operator.v1.22.7
         replaces: openshift-gitops-operator.v1.22.6
-        skipRange: '>=1.22.0 <1.22.7'
+        skipRange: '>=1.0.0 <1.22.7'
         bundle: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:de2388e79e28a9ac66e6931f1c193d67f37b874d05b39410d162f7e290dfd0fa
   - name: gitops-1.23
     supportedOCP: [v4.18, v4.19, v4.20, v4.21, v4.22, v5.0]
