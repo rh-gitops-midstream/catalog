@@ -95,7 +95,7 @@ spec:
     - name: build-overlay
       # Pinned: buildah 1.45 mounts an overlay over the build context, which fails in
       # Konflux pods ("mount overlay ... userxattr: invalid", exit 125). Check that before bumping.
-      image: quay.io/buildah/stable:v1.46.1@sha256:04901e724c5d1db62672c48472fe4b2b85daeb910d8a6f48fb5c4910dbba52bc
+      image: quay.io/buildah/stable:v1.46.1@sha256:e4b804a8393d74c7547f7c222f39c6a69cff3407800d137934e801240ce07dbe
       volumeMounts:
         - name: source
           mountPath: /workspace/source
