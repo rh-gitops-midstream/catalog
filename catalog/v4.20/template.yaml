@@ -934,6 +934,9 @@ entries:
   - name: openshift-gitops-operator.v1.23.0
     replaces: openshift-gitops-operator.v1.22.7
     skipRange: '>=1.0.0 <1.23.0'
+  - name: openshift-gitops-operator.v1.23.1
+    replaces: openshift-gitops-operator.v1.23.0
+    skipRange: '>=1.23.0 <1.23.1'
   name: latest
   package: openshift-gitops-operator
   schema: olm.channel
@@ -1411,12 +1414,17 @@ entries:
   - name: openshift-gitops-operator.v1.23.0
     replaces: openshift-gitops-operator.v1.22.7
     skipRange: '>=1.0.0 <1.23.0'
+  - name: openshift-gitops-operator.v1.23.1
+    replaces: openshift-gitops-operator.v1.23.0
+    skipRange: '>=1.23.0 <1.23.1'
 - schema: olm.bundle
   image: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:e8f87b855f43fb3d169826c0030d39402a9bfa81e8d80a278aebdbf93e5047f9
 - schema: olm.bundle
   image: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:525740db5f44354c29ad892377682e4e365738bc8fd81288ccbbd4b947531d46
 - schema: olm.bundle
   image: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:0356cbaba7767e70e1ec5c4b9b10154c9f4a71e496be9b4f9cc480515a7c116d
+- schema: olm.bundle
+  image: quay.io/redhat-user-workloads/rh-openshift-gitops-tenant/gitops-operator-bundle@sha256:96009615916414b58e2e1e56eb5c25c9ed4fd2a94b6fd9d4e8ce8d87a0a442a0
 schema: olm.template.basic
 
 
