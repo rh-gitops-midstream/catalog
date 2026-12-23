@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RESULTS_REPO="git@github.com:rh-gitops-release-qa/catalog-results.git"
+RESULTS_REPO="${RESULTS_REPO:-git@github.com:rh-gitops-release-qa/catalog-results.git}"
 RESULTS_FILE="results.jsonl"
 
 echo "Publishing pipeline results to ${RESULTS_REPO}..."
@@ -32,6 +32,7 @@ else
 fi
 
 REPO_DIR=$(mktemp -d)
+RECORD=$(mktemp)
 git clone --depth 1 "${RESULTS_REPO}" "${REPO_DIR}"
 
 SHARED_DIR="${SHARED_DIR:-/shared}"
@@ -83,33 +84,44 @@ if os.path.isfile(build_metadata):
     record["buildMetadata"] = bm
 
 print(json.dumps(record, separators=(",", ":")))
-' >> "${REPO_DIR}/${RESULTS_FILE}"
+' > "${RECORD}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [[ -f "${SCRIPT_DIR}/render-results.py" ]]; then
-  echo "Rendering dashboard..."
-  python3 "${SCRIPT_DIR}/render-results.py" "${REPO_DIR}"
-fi
 
 cd "${REPO_DIR}"
-git add -A
 git config user.name "Konflux Pipeline"
 git config user.email "noreply@konflux-ci.dev"
-git commit -m "Add results: ${PIPELINE_RUN_NAME:-unknown}"
+BRANCH_NAME=$(git symbolic-ref --short HEAD)
 
+# Legs of one run often finish together and push at the same time. Every publish appends to
+# the end of results.jsonl and re-renders the same pages, so rebasing onto the other push
+# always conflicts, and the row was lost. Instead, start again from what is there now and add
+# this row to it.
 PUBLISHED=false
-for attempt in 1 2 3; do
-  if git push; then
+for attempt in 1 2 3 4 5 6 7 8; do
+  if [[ $attempt -gt 1 ]]; then
+    echo "Push failed, retrying on the latest results (attempt ${attempt}/8)..."
+    sleep $((RANDOM % (attempt * 3) + 1))
+    git fetch --depth 1 origin "${BRANCH_NAME}" || continue
+    git reset --hard FETCH_HEAD
+    git clean -fdq
+  fi
+  cat "${RECORD}" >> "${RESULTS_FILE}"
+  if [[ -f "${SCRIPT_DIR}/render-results.py" ]]; then
+    echo "Rendering dashboard..."
+    python3 "${SCRIPT_DIR}/render-results.py" "${REPO_DIR}"
+  fi
+  git add -A
+  git commit -q -m "Add results: ${PIPELINE_RUN_NAME:-unknown}"
+  if git push origin "HEAD:${BRANCH_NAME}"; then
     echo "Results published successfully"
     PUBLISHED=true
     break
   fi
-  echo "Push failed (attempt ${attempt}/3), rebasing and retrying..."
-  git pull --rebase || true
 done
 if [[ "$PUBLISHED" != "true" ]]; then
-  echo "ERROR: Failed to publish results after 3 attempts"
+  echo "ERROR: Failed to publish results after 8 attempts"
   exit 1
 fi
 
-rm -rf "${REPO_DIR}"
+rm -rf "${REPO_DIR}" "${RECORD}"
