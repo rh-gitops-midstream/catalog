@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Split one suite's failures into new and known, for the release run's Slack summary.
 
-Usage: classify-failures.py <known-failures.yaml> <counts.json> <suite> <channel> <ocp>
+Usage: classify-failures.py <known-failures.yaml> <counts.json> <suite> <channel> <ocp> [fips]
 
 <known-failures.yaml> is the hand-maintained list in rh-gitops-release-qa/catalog-results
 (see the comment at the top of that file for its format). Either file may be missing: no
 list means every failure is new, no counts means the suite reported no test names and only
-a suite-wide entry can mark it known.
+a suite-wide entry can mark it known. [fips] is the cluster's FIPS mode, "true" or "false".
+Without it, entries that ask for a FIPS mode do not match, so the failure stays loud.
 
 Prints tab-separated lines, each starting with a tab so the summary can tell them from the
 suite line they belong to:
@@ -66,7 +67,7 @@ def short_name(name):
     return name if len(name) <= MAX_NAME else name[: MAX_NAME - 1] + "…"
 
 
-def applies(entry, suite, channel, ocp, today):
+def applies(entry, suite, channel, ocp, fips, today):
     if entry.get("expires") and str(entry["expires"]) < today:
         return False
     suites = [s.removesuffix(".sh") for s in as_list(entry.get("suite"))]
@@ -75,6 +76,9 @@ def applies(entry, suite, channel, ocp, today):
     if as_list(entry.get("channels")) and channel not in as_list(entry.get("channels")):
         return False
     if as_list(entry.get("ocp")) and ocp not in as_list(entry.get("ocp")):
+        return False
+    # YAML true and "true" both read as "true" here.
+    if entry.get("fips") is not None and str(entry["fips"]).lower() != fips:
         return False
     return True
 
@@ -88,14 +92,15 @@ def matches(entry, name):
 
 
 def main():
-    if len(sys.argv) != 6:
+    if len(sys.argv) not in (6, 7):
         print(__doc__, file=sys.stderr)
         sys.exit(1)
-    known_path, counts_path, suite, channel, ocp = sys.argv[1:]
+    known_path, counts_path, suite, channel, ocp = sys.argv[1:6]
+    fips = sys.argv[6].strip().lower() if len(sys.argv) == 7 else ""
     today = datetime.date.today().isoformat()
 
     try:
-        entries = [e for e in load_known(known_path) if applies(e, suite, channel, ocp, today)]
+        entries = [e for e in load_known(known_path) if applies(e, suite, channel, ocp, fips, today)]
     except Exception as e:  # a broken list must not hide the failures
         print(f"could not read {known_path}: {e}", file=sys.stderr)
         entries = []
