@@ -14,6 +14,8 @@ set -euo pipefail
 # Optional:
 #   CLUSTER_USER        - OpenShift username (default: kubeadmin)
 #   CLUSTER_PASSWORD    - OpenShift password (auto-discovered if not set)
+#   CLUSTER_LOGIN_DIR   - directory with username, password and idp files for the console
+#                         login; the hive-ops runner writes it (/shared/cluster-login)
 #   CONSOLE_URL         - OpenShift console URL (auto-discovered)
 #   ARGOCD_URL          - ArgoCD server URL (auto-discovered)
 #   IDP                 - Identity provider name (default: kube:admin)
@@ -23,6 +25,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/load-skip-patterns.sh"
 
 RESULTS_DIR="${RESULTS_DIR:-/tmp/task-logs}"
 mkdir -p "${RESULTS_DIR}"
+
+# set -e ends the script without a word when a step fails. Say which line it was: until
+# 2026-12 every UI run on the hive-ops runner stopped right after the browser download
+# with exit 1 and no message at all.
+trap 'echo "ERROR: run-ui-e2e-tests.sh stopped at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 ROOT_DIR=$(mktemp -d)
 TEST_REPO_URL="${TEST_REPO_URL:-https://github.com/redhat-developer/gitops-operator.git}"
@@ -48,10 +55,14 @@ npm ci 2>&1
 
 echo "Installing Playwright browser dependencies..."
 if command -v dnf &>/dev/null; then
-  dnf -y install \
+  # tsflags=nocaps: gtk3 pulls in gstreamer1, whose gst-ptp-helper carries file
+  # capabilities, and the test pod has no CAP_SETFCAP -- without it the whole transaction
+  # fails ("cpio: cap_set_file failed"). Chromium does not need the capability.
+  dnf -y --setopt=tsflags=nocaps install \
     alsa-lib atk at-spi2-atk cups-libs libdrm mesa-libgbm \
     gtk3 nss libXcomposite libXdamage libXrandr pango \
-    libxkbcommon libXScrnSaver 2>&1 || true
+    libxkbcommon libXScrnSaver 2>&1 \
+    || echo "WARNING: browser dependencies did not install; Chromium may fail to start"
 elif command -v apt-get &>/dev/null; then
   npx playwright install-deps chromium 2>&1 || true
 fi
@@ -89,24 +100,40 @@ fi
 
 # --- Get cluster credentials ---
 
-CLUSTER_USER="${CLUSTER_USER:-kubeadmin}"
+# Where the password comes from, first match wins:
+#   CLUSTER_PASSWORD          set by the caller
+#   $CLUSTER_LOGIN_DIR        the hive-ops runner: username, password and idp files, from
+#                             the hub's copy of the cluster's kubeadmin password (Hive,
+#                             HyperShift) or the htpasswd user it creates (OSD)
+#   /credentials/*password    Konflux EaaS clusters
+# The cluster itself cannot provide one: kube-system/kubeadmin holds only a bcrypt hash.
+LOGIN_DIR="${CLUSTER_LOGIN_DIR:-}"
+if [[ -z "${CLUSTER_PASSWORD:-}" && -n "$LOGIN_DIR" && -s "$LOGIN_DIR/password" ]]; then
+  CLUSTER_PASSWORD=$(cat "$LOGIN_DIR/password")
+  if [[ -z "${CLUSTER_USER:-}" && -s "$LOGIN_DIR/username" ]]; then
+    CLUSTER_USER=$(cat "$LOGIN_DIR/username")
+  fi
+  if [[ -z "${IDP:-}" && -s "$LOGIN_DIR/idp" ]]; then
+    IDP=$(cat "$LOGIN_DIR/idp")
+  fi
+  echo "Using the console login from ${LOGIN_DIR}"
+fi
+
 if [[ -z "${CLUSTER_PASSWORD:-}" ]]; then
-  PASS_FILE=$(find /credentials -name "*password" -type f 2>/dev/null | head -1)
+  # || true: with pipefail, find's exit status when /credentials does not exist made this
+  # assignment fail, and set -e ended the script here without a message.
+  PASS_FILE=$(find /credentials -name "*password" -type f 2>/dev/null | head -1 || true)
   if [[ -n "$PASS_FILE" ]]; then
     CLUSTER_PASSWORD=$(cat "$PASS_FILE")
     echo "Discovered cluster password from ${PASS_FILE}"
   fi
 fi
+CLUSTER_USER="${CLUSTER_USER:-kubeadmin}"
 
 if [[ -z "${CLUSTER_PASSWORD:-}" ]]; then
-  CLUSTER_PASSWORD=$(oc get secret kubeadmin -n kube-system \
-    -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-fi
-
-if [[ -z "${CLUSTER_PASSWORD:-}" ]]; then
-  echo "ERROR: CLUSTER_PASSWORD not set and could not be auto-discovered."
-  echo "Set CLUSTER_PASSWORD env var, ensure /credentials contains a password file,"
-  echo "or ensure kubeadmin secret exists in kube-system."
+  echo "ERROR: no console password for ${CLUSTER_USER}."
+  echo "Set CLUSTER_PASSWORD, or CLUSTER_LOGIN_DIR to a directory with a password file,"
+  echo "or provide /credentials/*password."
   exit 1
 fi
 
@@ -139,14 +166,24 @@ export PLAYWRIGHT_JUNIT_OUTPUT_NAME="${RESULTS_DIR}/junit-results.xml"
 rm -f .auth/storageState.json
 
 echo "Running UI E2E tests..."
+# --trace off: a trace records every fill(), so a retried login would put the console
+# password into test-results/, which goes into the public log bundle below.
+# set +e around it: under set -e and pipefail a failing test run ended the script on this
+# line, before the artifacts and the fallback JUnit below.
+set +e
 npx playwright test \
   --project=chromium \
   --reporter=list,junit \
+  --trace off \
   "${PLAYWRIGHT_EXTRA_ARGS[@]}" \
   2>&1 | tee "${RESULTS_DIR}/ui-e2e.log"
 TEST_EXIT_CODE=${PIPESTATUS[0]}
+set -e
 
 # --- Collect artifacts ---
+
+# The console session, never part of the logs.
+rm -f .auth/storageState.json
 
 for dir in playwright-report test-results; do
   if [[ -d "$dir" ]]; then
