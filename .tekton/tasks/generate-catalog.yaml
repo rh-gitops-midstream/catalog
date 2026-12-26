@@ -46,7 +46,7 @@ spec:
         make catalog ocp=$(params.ocp-version)
 
     - name: create-trusted-artifact
-      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:6d4704e8f9722f1f62aff722ab226d06fd40d61eb226d3d8df8f700592ef6ba7
+      image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:02525f7aabd583d132de45af02b67fc32e3440661a319dc281f23bfbfce0d66c
       args:
         - create
         - --store
